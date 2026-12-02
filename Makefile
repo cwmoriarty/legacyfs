@@ -1,6 +1,7 @@
 CC       ?= cc
 AR       ?= ar
 PREFIX   ?= /usr/local
+SBINDIR  ?= $(PREFIX)/sbin
 DESTDIR  ?=
 BUILD    ?= build
 
@@ -80,6 +81,16 @@ FUSE_ALIASES := \
 	fuse-xfs \
 	fuse-udf
 
+MOUNT_HELPERS := \
+	mount.legacyfs \
+	mount.reiserfs \
+	mount.sysv \
+	mount.ufs \
+	mount.jfs \
+	mount.minix \
+	mount.romfs \
+	mount.cramfs
+
 TARGETS := $(STATIC_LIB) $(CLI_BIN)
 ifeq ($(ENABLE_FUSE),1)
   TARGETS += $(FUSE_BIN)
@@ -129,9 +140,13 @@ install: all
 	cp -p $(STATIC_LIB) "$(DESTDIR)$(PREFIX)/lib/liblegacyfs.a"
 	cp -p $(CLI_BIN) "$(DESTDIR)$(PREFIX)/bin/legacyfs"
 	@if [ "$(ENABLE_FUSE)" = "1" ]; then \
+		mkdir -p "$(DESTDIR)$(SBINDIR)"; \
 		cp -p $(FUSE_BIN) "$(DESTDIR)$(PREFIX)/bin/legacyfs-mount"; \
 		for alias in $(FUSE_ALIASES); do \
 			ln -sf legacyfs-mount "$(DESTDIR)$(PREFIX)/bin/$$alias"; \
+		done; \
+		for h in $(MOUNT_HELPERS); do \
+			ln -sf ../bin/legacyfs-mount "$(DESTDIR)$(SBINDIR)/$$h"; \
 		done; \
 	fi
 

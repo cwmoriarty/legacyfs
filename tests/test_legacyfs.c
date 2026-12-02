@@ -1140,6 +1140,11 @@ static void test_tier2_probes_and_fuzz_bounds(void) {
     memset(buf, 0, sz); put_le32(buf + 4096, 0xa92b4efcU); assert_probe_kind(buf, sz, LEGACYFS_KIND_LINUX_RAID);
     memset(buf, 0, sz); memcpy(buf + 4086, "SWAPSPACE2", 10); assert_probe_kind(buf, sz, LEGACYFS_KIND_LINUX_SWAP);
 
+    assert(legacyfs_kind_from_name("/usr/sbin/mount.reiserfs") == LEGACYFS_KIND_REISERFS);
+    assert(legacyfs_kind_from_name("/sbin/mount.sysv") == LEGACYFS_KIND_SYSV);
+    assert(legacyfs_kind_from_name("mount.ufs") == LEGACYFS_KIND_UFS);
+    assert(legacyfs_kind_from_name("/usr/sbin/mount.legacyfs") == LEGACYFS_KIND_UNKNOWN);
+
     free(buf);
 }
 

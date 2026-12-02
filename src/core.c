@@ -81,6 +81,8 @@ legacyfs_kind_t legacyfs_kind_from_name(const char *name) {
     base = base ? (base + 1) : name;
     if (strncmp(base, "fuse-", 5) == 0) {
         base += 5;
+    } else if (strncmp(base, "mount.", 6) == 0) {
+        base += 6;
     }
     for (size_t i = 1; i < sizeof(k_formats) / sizeof(k_formats[0]); i++) {
         if (strcasecmp(base, k_formats[i].short_name) == 0) {

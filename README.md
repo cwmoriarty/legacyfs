@@ -26,6 +26,21 @@ In addition to the 13 mountable families above, `legacyfs_probe` identifies and 
 
 ## Build and Test
 
+### Prebuilt Linux Packages (`.deb` and Portable `.tar.gz`)
+
+Install the prebuilt `amd64` or `arm64` Debian/Ubuntu package or portable Linux archive from [Releases](https://github.com/cwmoriarty/legacyfs/releases):
+
+```bash
+sudo apt install ./legacyfs_0.3.0_amd64.deb
+
+# Standard Linux mount(8) and /etc/fstab helpers are installed into /usr/sbin
+# (restoring user-space read-only support for ReiserFS removed in Linux 6.13 and SysV removed in Linux 6.15):
+sudo mount -t reiserfs /dev/sdb1 /mnt/archive -o ro,uid=1000
+sudo mount -t ufs /dev/sdc1 /mnt/bsd -o ro,uid=1000
+```
+
+### Build from Source
+
 Build the static library, CLI, and FUSE3 driver (auto-detects Linux `libfuse3` and macOS `FUSE-T`):
 
 ```bash

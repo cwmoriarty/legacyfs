@@ -1,10 +1,7 @@
 build/
-out/
-dist/
 *.o
 *.a
-*.dylib
-*.so
-*.dSYM/
+*.tar.gz
+*.deb
 .DS_Store
-legacyfs-*.tar.gz
+*.dSYM/

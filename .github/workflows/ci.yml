@@ -1,26 +1,87 @@
-name: CI
+name: CI and Linux Releases
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
+permissions:
+  contents: write
+
 jobs:
-  linux:
+  linux-x64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install FUSE3 headers
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev zlib1g-dev
+      - name: Install FUSE3 and packaging tools
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev zlib1g-dev dpkg-dev
       - name: Build library, CLI, and FUSE3 binaries
-        run: make WITH_FUSE=1
-      - name: Run unit and synthetic filesystem image suite
-        run: make check
-      - name: Run AddressSanitizer and UndefinedBehaviorSanitizer suite
-        run: make check-asan
-      - name: Run corrupted-image mutation fuzzing suite
-        run: make check-fuzz
+        run: make WITH_FUSE=1 CFLAGS="-O2 -Wall -Wextra -Werror -std=c11"
+      - name: Run unit, ASan, and fuzz suites
+        run: |
+          make check
+          make check-asan
+          make check-fuzz
+      - name: Package Linux x86_64 Tarball and DEB
+        run: |
+          chmod +x scripts/package-linux.sh
+          VERSION="${GITHUB_REF_NAME:-v0.3.0}"
+          ./scripts/package-linux.sh "$VERSION"
+          shasum -a 256 legacyfs-*-linux-x86_64.tar.gz legacyfs_*_amd64.deb
+      - name: Upload Linux x86_64 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacyfs-linux-x86_64-packages
+          path: |
+            legacyfs-*-linux-x86_64.tar.gz
+            legacyfs_*_amd64.deb
+      - name: Attach Linux x86_64 Packages to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            legacyfs-*-linux-x86_64.tar.gz
+            legacyfs_*_amd64.deb
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FUSE3 and packaging tools (ARM64)
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev zlib1g-dev dpkg-dev
+      - name: Build library, CLI, and FUSE3 binaries
+        run: make WITH_FUSE=1 CFLAGS="-O2 -Wall -Wextra -Werror -std=c11"
+      - name: Run unit, ASan, and fuzz suites
+        run: |
+          make check
+          make check-asan
+          make check-fuzz
+      - name: Package Linux arm64 Tarball and DEB
+        run: |
+          chmod +x scripts/package-linux.sh
+          VERSION="${GITHUB_REF_NAME:-v0.3.0}"
+          ./scripts/package-linux.sh "$VERSION"
+          shasum -a 256 legacyfs-*-linux-arm64.tar.gz legacyfs_*_arm64.deb
+      - name: Upload Linux arm64 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacyfs-linux-arm64-packages
+          path: |
+            legacyfs-*-linux-arm64.tar.gz
+            legacyfs_*_arm64.deb
+      - name: Attach Linux arm64 Packages to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            legacyfs-*-linux-arm64.tar.gz
+            legacyfs_*_arm64.deb
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   macos:
     runs-on: macos-15
@@ -28,9 +89,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build library and CLI
         run: make WITH_FUSE=0
-      - name: Run unit and synthetic filesystem image suite
-        run: make WITH_FUSE=0 check
-      - name: Run AddressSanitizer and UndefinedBehaviorSanitizer suite
-        run: make check-asan
-      - name: Run corrupted-image mutation fuzzing suite
-        run: make check-fuzz
+      - name: Run unit, ASan, and fuzz suites
+        run: |
+          make WITH_FUSE=0 check
+          make check-asan
+          make check-fuzz
