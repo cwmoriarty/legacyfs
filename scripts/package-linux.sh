@@ -3,6 +3,10 @@ set -euo pipefail
 
 VERSION="${1:-0.3.0}"
 VERSION_CLEAN="${VERSION#v}"
+case "$VERSION_CLEAN" in
+  [0-9]*) DEB_VERSION="$VERSION_CLEAN" ;;
+  *)      DEB_VERSION="0.0.0~${VERSION_CLEAN}" ;;
+esac
 UNAME_M="$(uname -m)"
 
 case "$UNAME_M" in
@@ -21,7 +25,7 @@ case "$UNAME_M" in
 esac
 
 STAGE_TAR="build/pkg-tar/legacyfs-${VERSION}-linux-${TAR_ARCH}"
-STAGE_DEB="build/pkg-deb/legacyfs_${VERSION_CLEAN}_${DEB_ARCH}"
+STAGE_DEB="build/pkg-deb/legacyfs_${DEB_VERSION}_${DEB_ARCH}"
 
 rm -rf "build/pkg-tar" "build/pkg-deb"
 mkdir -p "$STAGE_TAR" "$STAGE_DEB/DEBIAN"
@@ -35,7 +39,7 @@ tar -czf "legacyfs-${VERSION}-linux-${TAR_ARCH}.tar.gz" -C "build/pkg-tar" "lega
 make install WITH_FUSE=1 PREFIX="/usr" DESTDIR="$(pwd)/$STAGE_DEB"
 cat > "$STAGE_DEB/DEBIAN/control" <<EOF
 Package: legacyfs
-Version: ${VERSION_CLEAN}
+Version: ${DEB_VERSION}
 Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
@@ -49,7 +53,7 @@ Description: Read-only archival filesystem library, CLI, and FUSE3 mount helpers
 EOF
 
 if command -v dpkg-deb >/dev/null 2>&1; then
-  dpkg-deb --build --root-owner-group "$STAGE_DEB" "legacyfs_${VERSION_CLEAN}_${DEB_ARCH}.deb"
+  dpkg-deb --build --root-owner-group "$STAGE_DEB" "legacyfs_${DEB_VERSION}_${DEB_ARCH}.deb"
 fi
 
 if [ -x "$STAGE_DEB/usr/sbin/mount.reiserfs" ]; then
