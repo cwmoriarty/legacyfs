@@ -5,6 +5,7 @@
 #include "legacyfs.h"
 #include <errno.h>
 #include <fuse.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,6 +111,7 @@ static int lfs_fuse_open(const char *path, struct fuse_file_info *fi) {
 
 static int lfs_fuse_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
     if (offset < 0) return -EINVAL;
+    if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
     pthread_mutex_lock(&g_state.lock);
     uint64_t ino = (fi && fi->fh != 0) ? fi->fh : 0;
     int rc = 0;

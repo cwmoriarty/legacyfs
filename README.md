@@ -4,8 +4,10 @@
 
 ## Capabilities
 
-### Read-Only Mount and Extraction (13 Filesystem Families)
+### Read-Only Mount and Extraction (15 Filesystem Families)
 Full superblock validation, directory listing, path lookup, symlink resolution, and file reading:
+- **OpenZFS** (vdev XDR `nvlist` metadata, uberblock ring selection, Fletcher-2 / Fletcher-4 / SHA-256 verification, `LZ4` / `LZJB` / `zlib` / `ZLE` decompression, MicroZAP and FatZAP directories, MOS -> DSL -> ZPL dataset traversal, and `SA` / `znode` attributes)
+- **F2FS** (dual checkpoint validation, `CURSEG_HOT_DATA` and compact summary NAT journals, 2-copy NAT blocks, `extra_attr` and inline data/dentries, multi-block hash-bucket directories, and direct/indirect node trees)
 - **Btrfs** (`sys_chunk_array` and `CHUNK_TREE` logical-to-physical mapping, multi-level `FS_TREE` traversal, inline and regular extents, and transparent `zlib` decompression)
 - **XFS** (`v4` and `v5` allocation groups, shortform and block/leaf directories, `bmbt` extents, and `BMAP`/`BMA3` B+tree forks)
 - **UDF** (`1.02` through `2.60`, File Entry and Extended File Entry, OSTA CS0 8-bit and UTF-16BE filenames, inline/short/long descriptors, and `PathComponent` symlinks)
@@ -21,8 +23,8 @@ Full superblock validation, directory listing, path lookup, symlink resolution, 
 - **SysV** (System V filesystem with 24-bit packed block pointers and indirect blocks)
 
 ### Superblock and Container Identification (`legacyfs_probe`, 37 Formats Total)
-In addition to the 13 mountable families above, `legacyfs_probe` identifies and extracts metadata (version, label, UUID, block size, and capacity) for:
-`Reiser4`, `F2FS`, `NILFS2`, `ZFS`, `GFS2`, `OCFS2`, `BCacheFS`, `BeFS`, `HPFS`, `Amiga AFFS`, `Classic Mac HFS`, `VMware VMFS`, `Microsoft ReFS`, `Wii WBFS`, `Xbox FATX`, `QNX4`, `QNX6`, `JFFS2`, `UBIFS`, `LUKS1`, `LUKS2`, `LVM2`, `Linux MD RAID`, and `Linux Swap`.
+In addition to the 15 mountable families above, `legacyfs_probe` identifies and extracts metadata (version, label, UUID, block size, and capacity) for:
+`Reiser4`, `NILFS2`, `GFS2`, `OCFS2`, `BCacheFS`, `BeFS`, `HPFS`, `Amiga AFFS`, `Classic Mac HFS`, `VMware VMFS`, `Microsoft ReFS`, `Wii WBFS`, `Xbox FATX`, `QNX4`, `QNX6`, `JFFS2`, `UBIFS`, `LUKS1`, `LUKS2`, `LVM2`, `Linux MD RAID`, and `Linux Swap`.
 
 ## Build and Test
 
@@ -31,12 +33,12 @@ In addition to the 13 mountable families above, `legacyfs_probe` identifies and 
 Install the prebuilt `amd64` or `arm64` Debian/Ubuntu package or portable Linux archive from [Releases](https://github.com/cwmoriarty/legacyfs/releases):
 
 ```bash
-sudo apt install ./legacyfs_0.3.0_amd64.deb
+sudo apt install ./legacyfs_0.4.0_amd64.deb
 
 # Standard Linux mount(8) and /etc/fstab helpers are installed into /usr/sbin
-# (restoring user-space read-only support for ReiserFS removed in Linux 6.13 and SysV removed in Linux 6.15):
+# (restoring user-space read-only support for ReiserFS removed in Linux 6.13, SysV removed in Linux 6.15, and out-of-tree OpenZFS pools):
 sudo mount -t reiserfs /dev/sdb1 /mnt/archive -o ro,uid=1000
-sudo mount -t ufs /dev/sdc1 /mnt/bsd -o ro,uid=1000
+sudo mount -t zfs /dev/sdc1 /mnt/tank -o ro,uid=1000
 ```
 
 ### Build from Source
@@ -55,7 +57,7 @@ make check-asan
 make check-fuzz
 ```
 
-Install headers, `liblegacyfs.a`, `legacyfs`, `legacyfs-mount`, and per-format aliases (`fuse-btrfs`, `fuse-xfs`, `fuse-udf`, `fuse-reiserfs`, `fuse-ufs`, `fuse-jfs`, `fuse-squashfs`, `fuse-erofs`, `fuse-iso9660`, `fuse-cramfs`, `fuse-romfs`, `fuse-minix`, `fuse-sysv`):
+Install headers, `liblegacyfs.a`, `legacyfs`, `legacyfs-mount`, and per-format aliases (`fuse-zfs`, `fuse-f2fs`, `fuse-btrfs`, `fuse-xfs`, `fuse-udf`, `fuse-reiserfs`, `fuse-ufs`, `fuse-jfs`, `fuse-squashfs`, `fuse-erofs`, `fuse-iso9660`, `fuse-cramfs`, `fuse-romfs`, `fuse-minix`, `fuse-sysv`):
 
 ```bash
 sudo make install PREFIX=/usr/local
@@ -87,7 +89,7 @@ fuse-reiserfs disk.img /mnt/reiser
 ## Downstream Integrations
 
 - **[Montserrat](https://github.com/cwmoriarty/montserrat):** Uses `CLegacyFS` and `legacyfs-mount` for superblock identification across 37 formats and read-only macOS FUSE-T / FSKit mounting.
-- **[TestDisk-NG](https://github.com/cwmoriarty/TestDisk-NG):** Links `liblegacyfs.a` so `[P] List Files` and `[C] Copy` can browse and recover files directly from ReiserFS, UFS/UFS2, JFS, SquashFS, EROFS, ISO9660, CramFS, ROMFS, Minix, and SysV partitions.
+- **[TestDisk-NG](https://github.com/cwmoriarty/TestDisk-NG):** Links `liblegacyfs.a` so `[P] List Files` and `[C] Copy` can browse and recover files directly from OpenZFS, F2FS, Btrfs, XFS, UDF, ReiserFS, UFS/UFS2, JFS, SquashFS, EROFS, ISO9660, CramFS, ROMFS, Minix, and SysV partitions.
 
 ## License
 

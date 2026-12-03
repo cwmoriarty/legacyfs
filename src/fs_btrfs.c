@@ -83,8 +83,9 @@ static int btrfs_map_logical(const btrfs_priv_t *p, uint64_t logical, uint64_t *
     for (size_t i = 0; i < p->chunk_count; i++) {
         uint64_t start = p->chunks[i].logical;
         uint64_t len = p->chunks[i].length;
-        if (logical >= start && logical < start + len) {
+        if (len > 0 && logical >= start && logical - start < len) {
             uint64_t delta = logical - start;
+            if (delta > UINT64_MAX - p->chunks[i].physical) return -EOVERFLOW;
             *out_phys = p->chunks[i].physical + delta;
             if (out_avail) *out_avail = len - delta;
             return 0;
@@ -513,7 +514,7 @@ static int btrfs_extent_cb(
     if (etype == 0) { /* INLINE */
         uint32_t inline_sz = data_len - 21U;
         uint64_t ext_len = (comp == 0) ? inline_sz : ram_bytes;
-        if (ext_len > (1ULL << 20)) return 0;
+        if (ext_len > (1ULL << 20) || ext_len > UINT64_MAX - ext_file_off) return 0;
         if (ext_file_off >= req_end || ext_file_off + ext_len <= r->req_off) return 0;
 
         uint8_t *plain = NULL;
@@ -549,6 +550,7 @@ static int btrfs_extent_cb(
     uint64_t inner_off = lfs_le64(data + 37U);
     uint64_t num_bytes = lfs_le64(data + 45U);
 
+    if (num_bytes == 0 || num_bytes > UINT64_MAX - ext_file_off) return 0;
     if (ext_file_off >= req_end || ext_file_off + num_bytes <= r->req_off) return 0;
     if (disk_bytenr == 0 || etype == 2) {
         /* Sparse hole or unwritten prealloc extent */

@@ -338,9 +338,26 @@ static int probe_tier2(
 
     /* F2FS at offset 1024 */
     if (head_len >= 1536 && lfs_le32(head + 1024) == 0xF2F52010U) {
-        fill_common(out, LEGACYFS_KIND_F2FS, "F2FS");
+        char fver[32];
+        snprintf(fver, sizeof(fver), "%u.%u", lfs_le16(head + 1024 + 4), lfs_le16(head + 1024 + 6));
+        fill_common(out, LEGACYFS_KIND_F2FS, fver);
         out->block_size = 4096U;
+        out->total_bytes = lfs_le64(head + 1024 + 36) * 4096ULL;
         lfs_format_uuid(head + 1024 + 108, out->uuid);
+        if (head_len >= 1024 + 124 + 256) {
+            size_t di = 0;
+            for (size_t i = 0; i < 127 && (1024U + 124U + i * 2U + 1U) < head_len; i++) {
+                uint16_t ch = lfs_le16(head + 1024U + 124U + i * 2U);
+                if (ch == 0) break;
+                if (ch >= 0x20U && ch < 0x7FU && di + 1U < sizeof(out->label)) {
+                    out->label[di++] = (char)ch;
+                } else if (ch >= 0x80U && ch < 0x800U && di + 2U < sizeof(out->label)) {
+                    out->label[di++] = (char)(0xC0U | (ch >> 6));
+                    out->label[di++] = (char)(0x80U | (ch & 0x3FU));
+                }
+            }
+            out->label[di] = '\0';
+        }
         return 1;
     }
 
@@ -477,13 +494,35 @@ static int probe_tier2(
         }
     }
 
-    /* ZFS vdev uberblock at 128 KiB (offset 131072) */
-    uint8_t zbuf[1024];
-    if (try_read(fn, ctx, part_size, 131072ULL, sizeof(zbuf), zbuf)) {
-        if (lfs_le64(zbuf) == 0x00bab10cULL || lfs_be64(zbuf) == 0x00bab10cULL) {
-            fill_common(out, LEGACYFS_KIND_ZFS, "ZFS");
-            return 1;
+    /* ZFS vdev uberblock ring at 128 KiB..256 KiB (offset 131072) */
+    uint8_t zbuf[4096];
+    int zfs_found = 0;
+    for (uint64_t zoff = 131072ULL; zoff < 262144ULL && !zfs_found; zoff += sizeof(zbuf)) {
+        size_t chunk = sizeof(zbuf);
+        if (!try_read(fn, ctx, part_size, zoff, chunk, zbuf)) {
+            if (zoff == 131072ULL && try_read(fn, ctx, part_size, zoff, 1024U, zbuf)) {
+                chunk = 1024U;
+            } else {
+                break;
+            }
         }
+        for (size_t s = 0; s + 64U <= chunk; s += 1024U) {
+            if (lfs_le64(zbuf + s) == 0x00bab10cULL || lfs_be64(zbuf + s) == 0x00bab10cULL) {
+                zfs_found = 1;
+                break;
+            }
+        }
+        if (chunk < sizeof(zbuf)) break;
+    }
+    if (zfs_found) {
+        fill_common(out, LEGACYFS_KIND_ZFS, "OpenZFS");
+        out->block_size = 131072U;
+        if (part_size > 0x400000ULL) out->total_bytes = part_size - 0x400000ULL;
+        uint8_t nvl[16384];
+        if (try_read(fn, ctx, part_size, 16384ULL, sizeof(nvl), nvl)) {
+            lfs_zfs_parse_vdev_nvlist(nvl, sizeof(nvl), out->label, sizeof(out->label), out->uuid, sizeof(out->uuid));
+        }
+        return 1;
     }
 
     /* VMware VMFS at 1 MiB (offset 1048576) */

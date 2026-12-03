@@ -1143,9 +1143,565 @@ static void test_tier2_probes_and_fuzz_bounds(void) {
     assert(legacyfs_kind_from_name("/usr/sbin/mount.reiserfs") == LEGACYFS_KIND_REISERFS);
     assert(legacyfs_kind_from_name("/sbin/mount.sysv") == LEGACYFS_KIND_SYSV);
     assert(legacyfs_kind_from_name("mount.ufs") == LEGACYFS_KIND_UFS);
+    assert(legacyfs_kind_from_name("mount.f2fs") == LEGACYFS_KIND_F2FS);
+    assert(legacyfs_kind_from_name("mount.zfs") == LEGACYFS_KIND_ZFS);
     assert(legacyfs_kind_from_name("/usr/sbin/mount.legacyfs") == LEGACYFS_KIND_UNKNOWN);
 
     free(buf);
+}
+
+/* 14. Security regression test: legacyfs extract must reject symlink/directory traversal escapes */
+static void romfs_write_hdr(uint8_t *base, uint32_t off, uint32_t next_off, uint8_t type, uint32_t spec, uint32_t size, const char *name, const void *payload) {
+    uint8_t *h = base + off;
+    put_be32(h + 0, (next_off & ~15U) | (type & 7U));
+    put_be32(h + 4, spec);
+    put_be32(h + 8, size);
+    put_be32(h + 12, 0U);
+    size_t nlen = strlen(name);
+    memcpy(h + 16, name, nlen + 1);
+    size_t padded_name = ((nlen + 16U) & ~15U);
+    if (payload && size > 0) {
+        memcpy(h + 16U + padded_name, payload, size);
+    }
+}
+
+static void test_extract_symlink_escape_rejected(void) {
+    /* Build a malicious ROMFS image with:
+     *   root dir (0x20):
+     *     0x40: symlink "escape" -> "../outside"
+     *     0x80: dir     "escape" -> child 0xC0 ("pwned.txt" -> "ESCAPED")
+     *     0x100: symlink "abs.lnk" -> "/etc/passwd"
+     *     0x140: reg     "safe.txt" -> "SAFE_PAYLOAD"
+     *     0x190: symlink "ok.lnk" -> "safe.txt"
+     */
+    const uint32_t sz = 4096U;
+    uint8_t *img = (uint8_t *)calloc(1, sz);
+    assert(img != NULL);
+    memcpy(img, "-rom1fs-", 8);
+    put_be32(img + 8, sz);
+    strcpy((char *)img + 16, "SEC_TEST"); /* padded_name = 16 -> root at 0x20 */
+
+    romfs_write_hdr(img, 0x20U, 0U,     1U, 0x40U, 0U, ".", NULL);
+    romfs_write_hdr(img, 0x40U, 0x80U,  3U, 0U, 10U, "escape", "../outside");
+    romfs_write_hdr(img, 0x80U, 0x100U, 1U, 0xC0U, 0U, "escape", NULL);
+    romfs_write_hdr(img, 0xC0U, 0U,     2U, 0U, 7U, "pwned.txt", "ESCAPED");
+    romfs_write_hdr(img, 0x100U, 0x140U, 3U, 0U, 11U, "abs.lnk", "/etc/passwd");
+    romfs_write_hdr(img, 0x140U, 0x190U, 2U, 0U, 12U, "safe.txt", "SAFE_PAYLOAD");
+    romfs_write_hdr(img, 0x190U, 0U,     3U, 0U, 8U, "ok.lnk", "safe.txt");
+
+    char cmd_rm[512];
+    const char *tbase = "/tmp/legacyfs_sec_extract_test";
+    snprintf(cmd_rm, sizeof(cmd_rm), "rm -rf %s && mkdir -p %s/outside %s/dest", tbase, tbase, tbase);
+    assert(system(cmd_rm) == 0);
+
+    char img_path[256];
+    snprintf(img_path, sizeof(img_path), "%s/evil.romfs", tbase);
+    FILE *fp = fopen(img_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(img, 1, sz, fp) == sz);
+    fclose(fp);
+    free(img);
+
+    char cmd_ext[512];
+    snprintf(cmd_ext, sizeof(cmd_ext), "./build/legacyfs extract %s %s/dest >/dev/null 2>&1", img_path, tbase);
+    (void)system(cmd_ext);
+
+    /* Ensure nothing escaped into ../outside/pwned.txt and absolute symlink was not created */
+    char pwned_path[256];
+    snprintf(pwned_path, sizeof(pwned_path), "%s/outside/pwned.txt", tbase);
+    struct stat st;
+    assert(stat(pwned_path, &st) != 0);
+
+    char abs_lnk_path[256];
+    snprintf(abs_lnk_path, sizeof(abs_lnk_path), "%s/dest/abs.lnk", tbase);
+    assert(lstat(abs_lnk_path, &st) != 0);
+
+    snprintf(cmd_rm, sizeof(cmd_rm), "rm -rf %s", tbase);
+    (void)system(cmd_rm);
+}
+
+/* 15. Synthetic F2FS test (dual checkpoint pack, NAT bitmap + NAT journal, extra_attr, inline_data, indirect node, symlink) */
+static void test_f2fs(void) {
+    const uint32_t bsize = 4096U;
+    const uint32_t total_blks = 256U;
+    const size_t sz = (size_t)total_blks * bsize;
+    mem_img_t img = { (uint8_t *)calloc(1, sz), sz };
+    assert(img.data != NULL);
+
+    /* Layout (log_blocks_per_seg = 4 -> 16 blocks/seg for compact in-memory test):
+     *   blk 0: superblock at +1024
+     *   seg 1 (blk 16..31): cp_pack 1 (ver 1)
+     *   seg 2 (blk 32..47): cp_pack 2 (ver 5, newer!)
+     *   seg 3..4 (blk 48..79): 2-copy NAT segment pair (copy 0 at blk 48, copy 1 at blk 64)
+     *   seg 5+ (blk 80+): main area (node + data blocks)
+     */
+    uint8_t *sb = img.data + 1024U;
+    put_le32(sb + 0, 0xF2F52010U); /* magic */
+    put_le16(sb + 4, 1U);          /* major_ver */
+    put_le16(sb + 6, 16U);         /* minor_ver */
+    put_le32(sb + 8, 9U);          /* log_sectorsize = 512 */
+    put_le32(sb + 12, 3U);         /* log_sectors_per_block = 8 */
+    put_le32(sb + 16, 12U);        /* log_blocksize = 4096 */
+    put_le32(sb + 20, 4U);         /* log_blocks_per_seg = 4 (16 blks/seg) */
+    put_le32(sb + 24, 1U);
+    put_le32(sb + 28, 1U);
+    put_le64(sb + 36, total_blks); /* block_count */
+    put_le32(sb + 48, 15U);        /* segment_count */
+    put_le32(sb + 52, 2U);         /* segment_count_ckpt = 2 */
+    put_le32(sb + 60, 2U);         /* segment_count_nat = 2 (1 logical NAT seg) */
+    put_le32(sb + 72, 16U);        /* segment0_blkaddr */
+    put_le32(sb + 76, 16U);        /* cp_blkaddr = 16 */
+    put_le32(sb + 84, 48U);        /* nat_blkaddr = 48 */
+    put_le32(sb + 92, 80U);        /* main_blkaddr = 80 */
+    put_le32(sb + 96, 3U);         /* root_ino = 3 */
+
+    const char *vname = "F2FS_FLASH";
+    for (size_t i = 0; vname[i]; i++) {
+        put_le16(sb + 124U + i * 2U, (uint16_t)vname[i]);
+    }
+
+    /* Checkpoint pack 1 at blk 16: older version 1 */
+    uint8_t *cp1 = img.data + 16U * bsize;
+    put_le64(cp1 + 0, 1ULL);
+    put_le32(cp1 + 132, 0x01U); /* CP_UMOUNT_FLAG */
+    put_le32(cp1 + 136, 4U);
+    put_le32(cp1 + 140, 1U);
+    memcpy(img.data + 19U * bsize, cp1, 192U);
+
+    /* Checkpoint pack 2 at blk 32: newer version 5, CP_UMOUNT_FLAG | CP_COMPACT_SUM_FLAG (0x05) */
+    uint8_t *cp2 = img.data + 32U * bsize;
+    put_le64(cp2 + 0, 5ULL);
+    put_le64(cp2 + 8, 200ULL);
+    put_le64(cp2 + 16, 12ULL);
+    put_le32(cp2 + 132, 0x05U); /* CP_UMOUNT_FLAG | CP_COMPACT_SUM_FLAG */
+    put_le32(cp2 + 136, 3U);    /* total 3 blocks: header(32), compact_sum(33), tail(34) */
+    put_le32(cp2 + 140, 1U);    /* cp_pack_start_sum = 1 -> blk 33 */
+    put_le32(cp2 + 156, 4U);    /* sit_ver_bitmap_bytesize = 4 */
+    put_le32(cp2 + 160, 4U);    /* nat_ver_bitmap_bytesize = 4 */
+    /* Set bit 0 of NAT bitmap (f2fs_test_bit(0) = 0x80) so NAT block 0 reads from 2nd copy at blk 48 + 16 = 64 */
+    cp2[192 + 4] = 0x80U;
+    memcpy(img.data + 34U * bsize, cp2, 200U);
+
+    /* Compact summary at blk 33: put nid=6 (symlink) and nid=7 (direct_node) into NAT journal! */
+    uint8_t *sum = img.data + 33U * bsize;
+    put_le16(sum + 0, 2U); /* n_nats = 2 */
+    /* entry 0 at +2: nid=6 -> blk 90 */
+    put_le32(sum + 2, 6U); sum[6] = 1U; put_le32(sum + 7, 6U); put_le32(sum + 11, 90U);
+    /* entry 1 at +15: nid=7 -> blk 91 */
+    put_le32(sum + 15, 7U); sum[19] = 1U; put_le32(sum + 20, 4U); put_le32(sum + 24, 91U);
+
+    /* NAT block 0 (2nd copy at blk 64 because nat_bitmap bit 0 == 1):
+     *   nid 3 (root dir) -> blk 80
+     *   nid 4 (flash.txt) -> blk 82
+     *   nid 5 (inline.cfg) -> blk 84
+     */
+    uint8_t *nat0 = img.data + 64U * bsize;
+    /* each f2fs_nat_entry is 9 bytes: version(1), ino(4), block_addr(4) */
+    nat0[3 * 9 + 0] = 1U; put_le32(nat0 + 3 * 9 + 1, 3U); put_le32(nat0 + 3 * 9 + 5, 80U);
+    nat0[4 * 9 + 0] = 1U; put_le32(nat0 + 4 * 9 + 1, 4U); put_le32(nat0 + 4 * 9 + 5, 82U);
+    nat0[5 * 9 + 0] = 1U; put_le32(nat0 + 5 * 9 + 1, 5U); put_le32(nat0 + 5 * 9 + 5, 84U);
+
+    /* Root dir inode (nid=3) at blk 80 with F2FS_EXTRA_ATTR (i_extra_isize = 36 -> 9 slots), dentry block at blk 81 */
+    uint8_t *rn = img.data + 80U * bsize;
+    put_le16(rn + 0, S_IFDIR | 0755U);
+    rn[3] = 0x20U | 0x10U; /* F2FS_EXTRA_ATTR | F2FS_INLINE_DOTS */
+    put_le32(rn + 12, 2U);
+    put_le64(rn + 16, bsize);
+    put_le64(rn + 24, 2U);
+    put_le32(rn + 84, 3U); /* i_pino = 3 */
+    put_le16(rn + 360, 36U); /* i_extra_isize = 36 */
+    put_le32(rn + 360 + 36, 81U); /* first i_addr -> dentry block 81 */
+    put_le32(rn + 4072, 3U); put_le32(rn + 4076, 3U);
+
+    /* Dentry block at blk 81:
+     *   slot 0..1 ("flash.txt", 9 chars = 2 slots) -> ino 4, FT_REG(1)
+     *   slot 2..3 ("inline.cfg", 10 chars = 2 slots) -> ino 5, FT_REG(1)
+     *   slot 4    ("f2fs.lnk", 8 chars = 1 slot) -> ino 6, FT_SYMLINK(7)
+     */
+    uint8_t *db = img.data + 81U * bsize;
+    db[0] = (1U << 0) | (1U << 2) | (1U << 4); /* little-endian slot bits 0, 2, 4 */
+    uint8_t *de = db + 30U;
+    uint8_t *fn = db + 2384U;
+
+    put_le32(de + 0 * 11 + 4, 4U); put_le16(de + 0 * 11 + 8, 9U);  de[0 * 11 + 10] = 1U;
+    memcpy(fn + 0 * 8, "flash.txt", 9U);
+
+    put_le32(de + 2 * 11 + 4, 5U); put_le16(de + 2 * 11 + 8, 10U); de[2 * 11 + 10] = 1U;
+    memcpy(fn + 2 * 8, "inline.cfg", 10U);
+
+    put_le32(de + 4 * 11 + 4, 6U); put_le16(de + 4 * 11 + 8, 8U);  de[4 * 11 + 10] = 7U;
+    memcpy(fn + 4 * 8, "f2fs.lnk", 8U);
+
+    /* Regular file inode (nid=4) at blk 82:
+     * Make extra_isize=3688 so addrs_per_inode = 1 (slot 0 -> blk 83), and block 1 comes from i_nid[0] = 7 (blk 91 -> data blk 92)!
+     */
+    const char *part0_prefix = "F2FS_HEAD_";
+    const char *tail_msg = "TAIL_ACROSS_DIRECT_NODE!";
+    size_t file_sz = bsize + strlen(tail_msg);
+    uint8_t *fn4 = img.data + 82U * bsize;
+    put_le16(fn4 + 0, S_IFREG | 0644U);
+    fn4[3] = 0x20U; /* F2FS_EXTRA_ATTR */
+    put_le32(fn4 + 12, 1U);
+    put_le64(fn4 + 16, file_sz);
+    put_le64(fn4 + 24, 3U);
+    put_le16(fn4 + 360, 3688U); /* leaves (3692 - 3688)/4 = 1 direct addr in inode! */
+    put_le32(fn4 + 360 + 3688U, 83U); /* logical blk 0 -> phys blk 83 */
+    put_le32(fn4 + 4052, 7U);         /* i_nid[0] -> direct node nid 7 (at blk 91) */
+    put_le32(fn4 + 4072, 4U); put_le32(fn4 + 4076, 4U);
+
+    memset(img.data + 83U * bsize, 'A', bsize);
+    memcpy(img.data + 83U * bsize, part0_prefix, strlen(part0_prefix));
+    /* Direct node nid=7 at blk 91: addr[0] -> blk 92 */
+    uint8_t *dn7 = img.data + 91U * bsize;
+    put_le32(dn7 + 0, 92U);
+    put_le32(dn7 + 4072, 7U); put_le32(dn7 + 4076, 4U);
+    memcpy(img.data + 92U * bsize, tail_msg, strlen(tail_msg));
+
+    /* Inline regular file (nid=5) at blk 84: F2FS_EXTRA_ATTR | F2FS_INLINE_DATA | F2FS_DATA_EXIST */
+    const char *inline_txt = "mode=flash_friendly\n";
+    uint8_t *fn5 = img.data + 84U * bsize;
+    put_le16(fn5 + 0, S_IFREG | 0644U);
+    fn5[3] = 0x20U | 0x02U | 0x08U;
+    put_le32(fn5 + 12, 1U);
+    put_le64(fn5 + 16, strlen(inline_txt));
+    put_le16(fn5 + 360, 36U);
+    /* inline_data starts at 360 + extra_isize(36) + 4 = 400 */
+    memcpy(fn5 + 400U, inline_txt, strlen(inline_txt));
+    put_le32(fn5 + 4072, 5U); put_le32(fn5 + 4076, 5U);
+
+    /* Symlink inode (nid=6) at blk 90: F2FS_INLINE_DATA | F2FS_DATA_EXIST -> "flash.txt" */
+    const char *lnk = "flash.txt";
+    uint8_t *fn6 = img.data + 90U * bsize;
+    put_le16(fn6 + 0, S_IFLNK | 0777U);
+    fn6[3] = 0x02U | 0x08U;
+    put_le32(fn6 + 12, 1U);
+    put_le64(fn6 + 16, strlen(lnk));
+    /* extra_isize=0 -> inline_data at 360 + 4 = 364 */
+    memcpy(fn6 + 364U, lnk, strlen(lnk));
+    put_le32(fn6 + 4072, 6U); put_le32(fn6 + 4076, 6U);
+
+    legacyfs_probe_info_t pinfo;
+    assert(legacyfs_probe_io(mem_read_cb, &img, img.size, &pinfo) == 0);
+    assert(pinfo.kind == LEGACYFS_KIND_F2FS);
+    assert(pinfo.can_mount_ro == 1);
+    assert(strcmp(pinfo.label, "F2FS_FLASH") == 0);
+
+    legacyfs_t *fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_UNKNOWN, &fs) == 0);
+
+    /* Verify multi-block file spanning inode direct addr + i_nid[0] direct node */
+    uint64_t ino4 = 0;
+    assert(legacyfs_lookup_path(fs, "/flash.txt", &ino4) == 0);
+    char rbuf[8192];
+    size_t got = 0;
+    assert(legacyfs_read(fs, ino4, 0, sizeof(rbuf), rbuf, &got) == 0);
+    assert(got == file_sz);
+    assert(memcmp(rbuf, part0_prefix, strlen(part0_prefix)) == 0);
+    assert(memcmp(rbuf + bsize, tail_msg, strlen(tail_msg)) == 0);
+
+    /* Verify inline_data file */
+    uint64_t ino5 = 0;
+    assert(legacyfs_lookup_path(fs, "/inline.cfg", &ino5) == 0);
+    assert(legacyfs_read(fs, ino5, 0, sizeof(rbuf), rbuf, &got) == 0);
+    assert(got == strlen(inline_txt) && memcmp(rbuf, inline_txt, got) == 0);
+
+    /* Verify symlink */
+    uint64_t ino6 = 0;
+    assert(legacyfs_lookup_path(fs, "/f2fs.lnk", &ino6) == 0);
+    size_t llen = 0;
+    assert(legacyfs_readlink(fs, ino6, rbuf, sizeof(rbuf), &llen) == 0);
+    assert(llen == strlen(lnk) && strcmp(rbuf, lnk) == 0);
+
+    legacyfs_close(fs);
+    free(img.data);
+}
+
+/* 16. Synthetic OpenZFS test (vdev XDR nvlist, uberblock ring, Fletcher-4, LZ4 block, MOS->DSL->ZPL, SA + microzap) */
+static void zfs_fletcher4_fill(const uint8_t *blk, size_t psize, uint8_t *bp) {
+    uint64_t a = 0, b = 0, c = 0, d = 0;
+    for (size_t i = 0; i < psize; i += 4U) {
+        uint32_t w = (uint32_t)blk[i] | ((uint32_t)blk[i + 1] << 8) |
+                     ((uint32_t)blk[i + 2] << 16) | ((uint32_t)blk[i + 3] << 24);
+        a += w; b += a; c += b; d += c;
+    }
+    put_le64(bp + 96, a);
+    put_le64(bp + 104, b);
+    put_le64(bp + 112, c);
+    put_le64(bp + 120, d);
+}
+
+static void zfs_make_bp(
+    uint8_t *bp,
+    const uint8_t *phys_blk,
+    uint64_t dva_byte_off,
+    uint32_t lsize,
+    uint32_t psize,
+    uint8_t compress,
+    uint8_t obj_type,
+    uint8_t level,
+    uint64_t txg
+) {
+    memset(bp, 0, 128U);
+    put_le64(bp + 0, psize >> 9);
+    put_le64(bp + 8, dva_byte_off >> 9);
+    uint64_t prop = ((uint64_t)((lsize >> 9) - 1U)) |
+                    ((uint64_t)((psize >> 9) - 1U) << 16) |
+                    ((uint64_t)compress << 32) |
+                    ((uint64_t)7U << 40) | /* ZIO_CHECKSUM_FLETCHER_4 */
+                    ((uint64_t)obj_type << 48) |
+                    ((uint64_t)level << 56) |
+                    (1ULL << 63);          /* little-endian */
+    put_le64(bp + 48, prop);
+    put_le64(bp + 72, txg);
+    put_le64(bp + 80, 1ULL);
+    zfs_fletcher4_fill(phys_blk, psize, bp);
+}
+
+static void zfs_mzap_add(uint8_t *blk, size_t idx, const char *name, uint64_t val) {
+    put_le64(blk + 0, (1ULL << 63) | 3ULL); /* ZBT_MICRO */
+    uint8_t *ent = blk + 64U + idx * 64U;
+    put_le64(ent + 0, val);
+    strncpy((char *)ent + 14U, name, 49U);
+}
+
+static void test_zfs(void) {
+    /* Vdev physical data starts at 4 MiB (0x400000); allocate 4.5 MiB */
+    const size_t data_base = 0x400000U;
+    const size_t sz = data_base + 512U * 1024U;
+    mem_img_t img = { (uint8_t *)calloc(1, sz), sz };
+    assert(img.data != NULL);
+
+    /* 1. XDR nvlist at +16384 in vdev label L0: pool name = "tank", pool_guid = 0x1122334455667788 */
+    uint8_t *nvl = img.data + 16384U;
+    nvl[0] = 1U; /* NV_ENCODE_XDR */
+    nvl[1] = 1U;
+    put_be32(nvl + 4, 0U); /* version 0 */
+    put_be32(nvl + 8, 1U); /* NV_UNIQUE_NAME */
+    /* nvpair 0 at +12: string "name" = "tank"
+     * encoded_sz(4) + decoded_sz(4) + name_len(4) + "name"(4) + type=9(4) + n_elem=1(4) + str_len(4) + "tank"(4) = 32B!
+     * Wait: in Solaris/ZFS XDR nvlist, every nvpair has:
+     *   encoded_sz (4), decoded_sz (4), string name (4 + aligned_len), data_type (4), n_elements (4), value...
+     */
+    uint8_t *p = nvl + 12U;
+    put_be32(p + 0, 32U);
+    put_be32(p + 4, 32U);
+    put_be32(p + 8, 4U); memcpy(p + 12, "name", 4U);
+    put_be32(p + 16, 9U); /* DATA_TYPE_STRING */
+    put_be32(p + 20, 1U); /* nelem = 1 */
+    put_be32(p + 24, 4U); memcpy(p + 28, "tank", 4U);
+    p += 32U;
+    /* nvpair 1: uint64 "pool_guid" = 0xCAFEBABE12345678ULL -> 4+4 + (4+12) + 4 + 4 + 8 = 40B */
+    put_be32(p + 0, 40U);
+    put_be32(p + 4, 40U);
+    put_be32(p + 8, 9U); memcpy(p + 12, "pool_guid", 9U);
+    put_be32(p + 24, 8U); /* DATA_TYPE_UINT64 */
+    put_be32(p + 28, 1U);
+    put_be64(p + 32, 0xCAFEBABE12345678ULL);
+
+    /* Allocate 4 KiB blocks inside the vdev data area (relative to data_base = 0x400000):
+     *   dva 0x0000: MOS objset_phys_t (4096B)
+     *   dva 0x1000: MOS meta dnode array block 0 (objects 0..7, 4096B)
+     *   dva 0x2000: MOS obj 1 ZAP ("root_dataset" -> 2)
+     *   dva 0x3000: ZPL objset_phys_t (4096B)
+     *   dva 0x4000: ZPL meta dnode array block 0 (objects 0..7, 4096B)
+     *   dva 0x5000: ZPL obj 1 MASTER_NODE ZAP ("ROOT" -> 4, "SA_ATTRS" -> 2)
+     *   dva 0x6000: ZPL obj 2 SA_ATTRS ZAP ("REGISTRY" -> 3, "LAYOUTS" -> 5)
+     *   dva 0x7000: ZPL obj 3 REGISTRY ZAP
+     *   dva 0x8000: ZPL obj 5 LAYOUTS FatZAP (leaf at block 1 = dva 0x9000)
+     *   dva 0xA000: ZPL obj 4 ROOT dir ZAP ("pool.txt" -> 6, "z.lnk" -> 7)
+     *   dva 0xB000: ZPL obj 6 regular file LZ4-compressed data block (psize=512, lsize=4096)
+     */
+    uint8_t *mos_os    = img.data + data_base + 0x0000U;
+    uint8_t *mos_dnarr = img.data + data_base + 0x1000U;
+    uint8_t *mos_zap1  = img.data + data_base + 0x2000U;
+    uint8_t *zpl_os    = img.data + data_base + 0x3000U;
+    uint8_t *zpl_dnarr = img.data + data_base + 0x4000U;
+    uint8_t *zpl_mn    = img.data + data_base + 0x5000U;
+    uint8_t *zpl_sa    = img.data + data_base + 0x6000U;
+    uint8_t *zpl_reg   = img.data + data_base + 0x7000U;
+    uint8_t *zpl_lay0  = img.data + data_base + 0x8000U;
+    uint8_t *zpl_lay1  = img.data + data_base + 0x9000U;
+    uint8_t *zpl_rdir  = img.data + data_base + 0xA000U;
+    uint8_t *zpl_fblk  = img.data + data_base + 0xB000U;
+
+    /* Build file LZ4 block at zpl_fblk: ZFS LZ4 starts with 4-byte BE compressed length + LZ4 raw block */
+    const char *msg = "OpenZFS copy-on-write ZPL dataset with Fletcher-4 and LZ4 block!";
+    size_t mlen = strlen(msg);
+    /* Single literal-only LZ4 sequence: token = (15 << 4), ext_len = mlen - 15, then mlen literal bytes */
+    assert(mlen >= 15 && mlen < 270);
+    uint32_t lz4_clen = 2U + (uint32_t)mlen;
+    put_be32(zpl_fblk + 0, lz4_clen);
+    zpl_fblk[4] = 0xF0U;
+    zpl_fblk[5] = (uint8_t)(mlen - 15U);
+    memcpy(zpl_fblk + 6U, msg, mlen);
+
+    /* ZPL ROOT dir microzap */
+    zfs_mzap_add(zpl_rdir, 0, "pool.txt", (8ULL << 60) | 6ULL);
+    zfs_mzap_add(zpl_rdir, 1, "z.lnk",    (10ULL << 60) | 7ULL);
+
+    /* ZPL MASTER_NODE & SA_ATTRS & REGISTRY microzaps */
+    zfs_mzap_add(zpl_mn, 0, "ROOT", 4ULL);
+    zfs_mzap_add(zpl_mn, 1, "SA_ATTRS", 2ULL);
+
+    zfs_mzap_add(zpl_sa, 0, "REGISTRY", 3ULL);
+    zfs_mzap_add(zpl_sa, 1, "LAYOUTS", 5ULL);
+
+    /* SA REGISTRY: SA_ATTR_ENCODE(len, attr_id): (len << 24) | attr_id */
+    zfs_mzap_add(zpl_reg, 0, "ZPL_MODE",    (8ULL << 24) | 0ULL);
+    zfs_mzap_add(zpl_reg, 1, "ZPL_SIZE",    (8ULL << 24) | 1ULL);
+    zfs_mzap_add(zpl_reg, 2, "ZPL_UID",     (8ULL << 24) | 2ULL);
+    zfs_mzap_add(zpl_reg, 3, "ZPL_GID",     (8ULL << 24) | 3ULL);
+    zfs_mzap_add(zpl_reg, 4, "ZPL_LINKS",   (8ULL << 24) | 4ULL);
+    zfs_mzap_add(zpl_reg, 5, "ZPL_MTIME",   (16ULL << 24) | 5ULL);
+    zfs_mzap_add(zpl_reg, 6, "ZPL_SYMLINK", (0ULL << 24) | 6ULL); /* variable-length! */
+
+    /* SA LAYOUTS FatZAP:
+     *   block 0 (zpl_lay0): ZBT_HEADER
+     *   block 1 (zpl_lay1): ZBT_LEAF with:
+     *     layout "2": [0(MODE), 1(SIZE), 2(UID), 3(GID), 4(LINKS), 5(MTIME)] (6 x uint16_t BE)
+     *     layout "3": [0(MODE), 1(SIZE), 4(LINKS), 6(SYMLINK)] (4 x uint16_t BE)
+     */
+    put_le64(zpl_lay0 + 0, (1ULL << 63) | 1ULL); /* ZBT_HEADER */
+    put_le64(zpl_lay0 + 8, 0x2F52AB2ABULL);
+    put_le64(zpl_lay1 + 0, (1ULL << 63) | 0ULL); /* ZBT_LEAF */
+    put_le32(zpl_lay1 + 24, 0x2AB1EAFU);
+    put_le16(zpl_lay1 + 30, 2U); /* 2 entries */
+    /* For 4096B leaf: chunks start at 48 + 4096/16 = 304, each chunk is 24 bytes */
+    uint8_t *chBase = zpl_lay1 + 304U;
+    /* Chunk 0: entry "2" -> name chunk 1 (2 bytes "2\0"), value chunk 2 (6 x 2B BE) */
+    chBase[0 * 24 + 0] = 252U; chBase[0 * 24 + 1] = 2U; put_le16(chBase + 0 * 24 + 2, 0xFFFFU);
+    put_le16(chBase + 0 * 24 + 4, 1U); put_le16(chBase + 0 * 24 + 6, 2U);
+    put_le16(chBase + 0 * 24 + 8, 2U); put_le16(chBase + 0 * 24 + 10, 6U);
+    chBase[1 * 24 + 0] = 251U; chBase[1 * 24 + 1] = '2'; chBase[1 * 24 + 2] = '\0'; put_le16(chBase + 1 * 24 + 22, 0xFFFFU);
+    chBase[2 * 24 + 0] = 251U;
+    for (uint16_t k = 0; k < 6U; k++) put_be16(chBase + 2 * 24 + 1U + k * 2U, k);
+    put_le16(chBase + 2 * 24 + 22, 0xFFFFU);
+
+    /* Chunk 3: entry "3" -> name chunk 4 ("3\0"), value chunk 5 ([0, 1, 4, 6]) */
+    chBase[3 * 24 + 0] = 252U; chBase[3 * 24 + 1] = 2U; put_le16(chBase + 3 * 24 + 2, 0xFFFFU);
+    put_le16(chBase + 3 * 24 + 4, 4U); put_le16(chBase + 3 * 24 + 6, 2U);
+    put_le16(chBase + 3 * 24 + 8, 5U); put_le16(chBase + 3 * 24 + 10, 4U);
+    chBase[4 * 24 + 0] = 251U; chBase[4 * 24 + 1] = '3'; chBase[4 * 24 + 2] = '\0'; put_le16(chBase + 4 * 24 + 22, 0xFFFFU);
+    chBase[5 * 24 + 0] = 251U;
+    put_be16(chBase + 5 * 24 + 1U, 0U);
+    put_be16(chBase + 5 * 24 + 3U, 1U);
+    put_be16(chBase + 5 * 24 + 5U, 4U);
+    put_be16(chBase + 5 * 24 + 7U, 6U);
+    put_le16(chBase + 5 * 24 + 22, 0xFFFFU);
+
+    /* Populate ZPL dnodes in zpl_dnarr (512B per object):
+     *   obj 1: MASTER_NODE -> zpl_mn (0x5000)
+     *   obj 2: SA_ATTRS -> zpl_sa (0x6000)
+     *   obj 3: REGISTRY -> zpl_reg (0x7000)
+     *   obj 4: ROOT dir -> zpl_rdir (0xA000), SA layout 2 bonus
+     *   obj 5: LAYOUTS FatZAP -> 2 blocks (0x8000, 0x9000 -> dn_nblkptr = 2)
+     *   obj 6: regular file -> zpl_fblk (0xB000, LZ4 compress=15, psize=512, lsize=4096), SA layout 2 bonus
+     *   obj 7: symlink -> SA layout 3 bonus with variable-length ZPL_SYMLINK = "pool.txt"
+     */
+    #define ZFS_INIT_DNODE(arr, oid, ot, nbp, btype, blen, blksz, maxblk) do { \
+        uint8_t *dn = (arr) + (size_t)(oid) * 512U; \
+        dn[0] = (ot); dn[1] = 17U; dn[2] = 1U; dn[3] = (nbp); dn[4] = (btype); \
+        put_le16(dn + 8, (uint16_t)((blksz) / 512U)); \
+        put_le16(dn + 10, (blen)); \
+        put_le64(dn + 16, (maxblk)); \
+    } while (0)
+
+    ZFS_INIT_DNODE(zpl_dnarr, 1, 21U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp(zpl_dnarr + 1 * 512U + 64U, zpl_mn, 0x5000ULL, 4096U, 4096U, 2U, 21U, 0U, 9ULL);
+
+    ZFS_INIT_DNODE(zpl_dnarr, 2, 43U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp(zpl_dnarr + 2 * 512U + 64U, zpl_sa, 0x6000ULL, 4096U, 4096U, 2U, 43U, 0U, 9ULL);
+
+    ZFS_INIT_DNODE(zpl_dnarr, 3, 45U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp(zpl_dnarr + 3 * 512U + 64U, zpl_reg, 0x7000ULL, 4096U, 4096U, 2U, 45U, 0U, 9ULL);
+
+    ZFS_INIT_DNODE(zpl_dnarr, 5, 46U, 2U, 0U, 0U, 4096U, 1ULL);
+    zfs_make_bp(zpl_dnarr + 5 * 512U + 64U,  zpl_lay0, 0x8000ULL, 4096U, 4096U, 2U, 46U, 0U, 9ULL);
+    zfs_make_bp(zpl_dnarr + 5 * 512U + 192U, zpl_lay1, 0x9000ULL, 4096U, 4096U, 2U, 46U, 0U, 9ULL);
+
+    /* Helper for SA layout 2 bonus (hdr_sz=8, layout=2: MODE(8), SIZE(8), UID(8), GID(8), LINKS(8), MTIME(16) = 56B -> total 64B) */
+    ZFS_INIT_DNODE(zpl_dnarr, 4, 20U, 1U, 44U, 64U, 4096U, 0ULL);
+    zfs_make_bp(zpl_dnarr + 4 * 512U + 64U, zpl_rdir, 0xA000ULL, 4096U, 4096U, 2U, 20U, 0U, 9ULL);
+    uint8_t *b4 = zpl_dnarr + 4 * 512U + 192U;
+    put_le32(b4 + 0, 0x2F505AU);
+    put_le16(b4 + 4, (1U << 10) | 2U); /* hdr_sz=8B, layout=2 */
+    put_le64(b4 + 8, S_IFDIR | 0755ULL);
+    put_le64(b4 + 16, 4ULL);
+    put_le64(b4 + 24, 1000ULL);
+    put_le64(b4 + 32, 1000ULL);
+    put_le64(b4 + 40, 2ULL);
+    put_le64(b4 + 48, 1700000000ULL);
+
+    /* Obj 6: regular file with LZ4 data block */
+    ZFS_INIT_DNODE(zpl_dnarr, 6, 19U, 1U, 44U, 64U, 4096U, 0ULL);
+    zfs_make_bp(zpl_dnarr + 6 * 512U + 64U, zpl_fblk, 0xB000ULL, 4096U, 512U, 15U /* LZ4 */, 19U, 0U, 9ULL);
+    uint8_t *b6 = zpl_dnarr + 6 * 512U + 192U;
+    put_le32(b6 + 0, 0x2F505AU);
+    put_le16(b6 + 4, (1U << 10) | 2U);
+    put_le64(b6 + 8, S_IFREG | 0644ULL);
+    put_le64(b6 + 16, mlen);
+    put_le64(b6 + 24, 1000ULL);
+    put_le64(b6 + 32, 1000ULL);
+    put_le64(b6 + 40, 1ULL);
+    put_le64(b6 + 48, 1700000000ULL);
+
+    /* Obj 7: SA symlink using layout 3 ([MODE, SIZE, LINKS, SYMLINK(var-len=8)], hdr_sz=8 with sa_lengths[0]=8 at +6) */
+    const char *zlnk = "pool.txt";
+    ZFS_INIT_DNODE(zpl_dnarr, 7, 19U, 1U, 44U, 40U, 512U, 0ULL);
+    uint8_t *b7 = zpl_dnarr + 7 * 512U + 192U;
+    put_le32(b7 + 0, 0x2F505AU);
+    put_le16(b7 + 4, (1U << 10) | 3U); /* hdr_sz=8B, layout=3 */
+    put_le16(b7 + 6, (uint16_t)strlen(zlnk)); /* var-len attr 0 length = 8 */
+    put_le64(b7 + 8, S_IFLNK | 0777ULL);
+    put_le64(b7 + 16, strlen(zlnk));
+    put_le64(b7 + 24, 1ULL);
+    memcpy(b7 + 32U, zlnk, strlen(zlnk));
+
+    /* ZPL objset_phys_t at zpl_os: os_meta_dnode points to zpl_dnarr (0x4000) */
+    ZFS_INIT_DNODE(zpl_os, 0, 10U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp(zpl_os + 64U, zpl_dnarr, 0x4000ULL, 4096U, 4096U, 2U, 10U, 0U, 9ULL);
+
+    /* MOS objects in mos_dnarr:
+     *   obj 1: pool directory microzap -> "root_dataset" = 2
+     *   obj 2: dsl_dir_phys_t -> dd_head_dataset_obj = 3 (at bonus +8)
+     *   obj 3: dsl_dataset_phys_t -> ds_bp at bonus +128 pointing to zpl_os (0x3000)
+     */
+    zfs_mzap_add(mos_zap1, 0, "root_dataset", 2ULL);
+    ZFS_INIT_DNODE(mos_dnarr, 1, 1U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp(mos_dnarr + 1 * 512U + 64U, mos_zap1, 0x2000ULL, 4096U, 4096U, 2U, 1U, 0U, 9ULL);
+
+    ZFS_INIT_DNODE(mos_dnarr, 2, 12U, 1U, 12U, 256U, 512U, 0ULL);
+    put_le64(mos_dnarr + 2 * 512U + 192U + 8U, 3ULL); /* dd_head_dataset_obj = 3 */
+
+    ZFS_INIT_DNODE(mos_dnarr, 3, 16U, 1U, 16U, 320U, 512U, 0ULL);
+    zfs_make_bp(mos_dnarr + 3 * 512U + 192U + 128U, zpl_os, 0x3000ULL, 4096U, 4096U, 2U, 11U, 0U, 9ULL);
+
+    /* MOS objset_phys_t at mos_os: os_meta_dnode points to mos_dnarr (0x1000) */
+    ZFS_INIT_DNODE(mos_os, 0, 10U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp(mos_os + 64U, mos_dnarr, 0x1000ULL, 4096U, 4096U, 2U, 10U, 0U, 9ULL);
+
+    #undef ZFS_INIT_DNODE
+
+    /* Uberblock ring at +131072: slot 0 has stale txg=5 (invalid rootbp), slot 4 (+4096) has live txg=9 */
+    uint8_t *ub0 = img.data + 131072U;
+    put_le64(ub0 + 0, 0x00bab10cULL);
+    put_le64(ub0 + 8, 5000ULL);
+    put_le64(ub0 + 16, 5ULL);
+
+    uint8_t *ub4 = img.data + 131072U + 4096U;
+    put_le64(ub4 + 0, 0x00bab10cULL);
+    put_le64(ub4 + 8, 5000ULL);
+    put_le64(ub4 + 16, 9ULL);
+    zfs_make_bp(ub4 + 40U, mos_os, 0x0000ULL, 4096U, 4096U, 2U, 11U, 0U, 9ULL);
+
+    legacyfs_probe_info_t pinfo;
+    assert(legacyfs_probe_io(mem_read_cb, &img, img.size, &pinfo) == 0);
+    assert(pinfo.kind == LEGACYFS_KIND_ZFS);
+    assert(pinfo.can_mount_ro == 1);
+    assert(strcmp(pinfo.label, "tank") == 0);
+
+    verify_file_and_link(&img, LEGACYFS_KIND_ZFS, "/pool.txt", msg, "/z.lnk", zlnk);
+    free(img.data);
 }
 
 int main(void) {
@@ -1175,6 +1731,12 @@ int main(void) {
     test_btrfs();
     printf("[legacyfs] Testing UDF (CS0 UTF-16BE + PathComponent)...\n");
     test_udf();
+    printf("[legacyfs] Testing extraction symlink/directory traversal hardening...\n");
+    test_extract_symlink_escape_rejected();
+    printf("[legacyfs] Testing F2FS (checkpoint + NAT journal + extra_attr + inline + indirect)...\n");
+    test_f2fs();
+    printf("[legacyfs] Testing OpenZFS (vdev XDR + uberblock + Fletcher-4 + LZ4 + MOS/ZPL/SA)...\n");
+    test_zfs();
     printf("[legacyfs] Testing all remaining filesystem and container probes...\n");
     test_tier2_probes_and_fuzz_bounds();
     printf("[legacyfs] All 37 filesystem and container tests passed.\n");

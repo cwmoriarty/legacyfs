@@ -69,12 +69,15 @@ static int sqfs_read_meta_bytes(legacyfs_t *fs, uint64_t block_disk_pos, uint32_
     uint64_t cur_pos = block_disk_pos;
     uint32_t cur_inner = inner_off;
     uint8_t mbuf[SQFS_META_SIZE];
+    uint32_t guard = 0;
 
     while (done < len) {
+        if (++guard > 4096U) return -EIO;
         size_t ulen = 0;
         uint64_t next_pos = 0;
         int rc = sqfs_read_meta_block(fs, cur_pos, mbuf, &ulen, &next_pos);
         if (rc != 0) return rc;
+        if (ulen == 0 || next_pos <= cur_pos) return -EIO;
         if (cur_inner >= ulen) {
             cur_inner -= (uint32_t)ulen;
             cur_pos = next_pos;
@@ -276,16 +279,21 @@ static int sqfs_readdir(legacyfs_t *fs, uint64_t dir_ino, legacyfs_readdir_cb cb
 
     uint32_t pos = 0;
     while (pos + 12U <= total_dir_bytes) {
-        uint32_t count = lfs_le32(dbuf + pos + 0) + 1U;
+        uint32_t raw_count = lfs_le32(dbuf + pos + 0);
+        if (raw_count > 65535U) {
+            free(dbuf);
+            return -EIO;
+        }
+        uint32_t count = raw_count + 1U;
         uint32_t start_blk = lfs_le32(dbuf + pos + 4);
         pos += 12U;
 
         for (uint32_t i = 0; i < count && pos + 8U <= total_dir_bytes; i++) {
             uint16_t e_off = lfs_le16(dbuf + pos + 0);
             uint16_t e_type = lfs_le16(dbuf + pos + 4);
-            uint16_t nlen = lfs_le16(dbuf + pos + 6) + 1U;
+            uint32_t nlen = (uint32_t)lfs_le16(dbuf + pos + 6) + 1U;
             pos += 8U;
-            if (pos + nlen > total_dir_bytes || nlen > 255U) {
+            if (nlen == 0U || nlen > 255U || pos + nlen > total_dir_bytes) {
                 free(dbuf);
                 return -EIO;
             }

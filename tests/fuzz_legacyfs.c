@@ -94,7 +94,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             LEGACYFS_KIND_ROMFS, LEGACYFS_KIND_ISO9660, LEGACYFS_KIND_SQUASHFS,
             LEGACYFS_KIND_EROFS, LEGACYFS_KIND_UFS, LEGACYFS_KIND_JFS,
             LEGACYFS_KIND_SYSV, LEGACYFS_KIND_BTRFS, LEGACYFS_KIND_XFS,
-            LEGACYFS_KIND_UDF
+            LEGACYFS_KIND_UDF, LEGACYFS_KIND_F2FS, LEGACYFS_KIND_ZFS
         };
         legacyfs_kind_t forced = k_mountable[data[0] % (sizeof(k_mountable) / sizeof(k_mountable[0]))];
         legacyfs_t *fs = NULL;
@@ -120,7 +120,7 @@ static uint64_t xorshift64(uint64_t *state) {
 
 static void seed_magic_template(uint8_t *buf, size_t cap, uint32_t variant, uint64_t *rng) {
     memset(buf, 0, cap);
-    switch (variant % 13U) {
+    switch (variant % 15U) {
     case 0: /* ReiserFS v3.6 */
         if (cap >= 70000) {
             memcpy(buf + 65536 + 52, "ReIsEr2Fs", 9);
@@ -210,6 +210,21 @@ static void seed_magic_template(uint8_t *buf, size_t cap, uint32_t variant, uint
             buf[256 * 512 + 17] = 0x10; buf[256 * 512 + 20] = 32;
         }
         break;
+    case 13: /* F2FS */
+        if (cap >= 98304) {
+            buf[1024 + 0] = 0x10; buf[1024 + 1] = 0x20; buf[1024 + 2] = 0xF5; buf[1024 + 3] = 0xF2;
+            buf[1024 + 16] = 12; buf[1024 + 20] = 4; buf[1024 + 36] = 24;
+            buf[1024 + 52] = 2; buf[1024 + 76] = 4; buf[1024 + 84] = 8;
+            buf[1024 + 92] = 12; buf[1024 + 96] = 3;
+        }
+        break;
+    case 14: /* OpenZFS */
+        if (cap >= 140000) {
+            buf[16384] = 1;
+            buf[131072 + 0] = 0x0c; buf[131072 + 1] = 0xb1; buf[131072 + 2] = 0xba; buf[131072 + 3] = 0x00;
+            buf[131072 + 16] = 4;
+        }
+        break;
     }
 
     /* Inject random corruptions, extreme lengths, and cyclic pointers */
@@ -241,7 +256,7 @@ int main(int argc, char **argv) {
     if (!buf) return 1;
 
     uint64_t rng = 0xC0FFEE123456789BULL;
-    printf("[legacyfs-fuzz] Running %u corrupted-image fuzz iterations across all 13 drivers...\n", iterations);
+    printf("[legacyfs-fuzz] Running %u corrupted-image fuzz iterations across all 15 drivers...\n", iterations);
 
     /* Edge-case tiny buffers (0B, 1B, 7B, 31B, 511B, 512B, 1023B) */
     static const size_t tiny_sizes[] = { 0, 1, 7, 31, 64, 511, 512, 1023, 2048, 4096 };

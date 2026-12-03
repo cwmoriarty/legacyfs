@@ -276,6 +276,7 @@ static int udf_read_fe_bytes(
 
         uint32_t lbn = lfs_le32(ad_ptr + pos + 4U);
         uint64_t req_end = offset + to_read;
+        if (ext_len > UINT64_MAX - cur_file_off) return -EOVERFLOW;
         if (cur_file_off < req_end && cur_file_off + ext_len > offset) {
             uint64_t ov_start = (offset > cur_file_off) ? offset : cur_file_off;
             uint64_t ov_end = (req_end < cur_file_off + ext_len) ? req_end : (cur_file_off + ext_len);

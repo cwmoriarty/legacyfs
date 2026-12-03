@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.3.0}"
+VERSION="${1:-0.4.0}"
+VERSION="${VERSION//\//-}"
 VERSION_CLEAN="${VERSION#v}"
+VERSION_CLEAN="${VERSION_CLEAN//_/-}"
 case "$VERSION_CLEAN" in
   [0-9]*) DEB_VERSION="$VERSION_CLEAN" ;;
   *)      DEB_VERSION="0.0.0~${VERSION_CLEAN}" ;;
@@ -49,7 +51,8 @@ Homepage: https://github.com/cwmoriarty/legacyfs
 Description: Read-only archival filesystem library, CLI, and FUSE3 mount helpers
  Bounds-checked C11 library, CLI inspector across 37 formats, and FUSE3 user-space
  mount driver with /usr/sbin/mount.<fstype> helpers (mount.reiserfs, mount.sysv,
- mount.ufs, mount.jfs, mount.minix, mount.romfs, mount.cramfs, mount.legacyfs).
+ mount.ufs, mount.jfs, mount.minix, mount.romfs, mount.cramfs, mount.f2fs,
+ mount.zfs, mount.legacyfs).
 EOF
 
 if command -v dpkg-deb >/dev/null 2>&1; then

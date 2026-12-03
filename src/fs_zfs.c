@@ -1,0 +1,1403 @@
+#include "internal.h"
+#include <stdio.h>
+#include <zlib.h>
+
+/*
+ * OpenZFS Pool & ZPL Dataset Read-Only Driver
+ *
+ * Supports:
+ * - Vdev label (L0..L3) XDR nvlist metadata ("name", "pool_guid", "ashift")
+ * - Uberblock ring scanning (selects highest valid ub_txg whose MOS rootbp decodes)
+ * - Block pointers: little- and big-endian, multi-DVA mirror fallback, embedded BPs,
+ *   1-level gang blocks, Fletcher-2 / Fletcher-4 / SHA-256 verification
+ * - Decompression: uncompressed, LZ4, LZJB, GZIP (zlib), and ZLE
+ * - Multi-level dnode indirect block trees, MicroZAP, and FatZAP
+ * - MOS -> root_dataset -> dsl_dir -> head dsl_dataset -> ZPL objset
+ * - Both modern SA (System Attributes + spill block) and legacy znode_phys_t metadata
+ */
+
+#define ZFS_UB_MAGIC            0x00bab10cULL
+#define ZFS_VDEV_HEADER_SIZE    0x400000ULL /* 4 MiB (L0 + L1 + boot header) */
+#define ZFS_LABEL_SIZE          262144ULL   /* 256 KiB */
+#define ZFS_NVLIST_OFF          16384ULL
+#define ZFS_NVLIST_SIZE         114688ULL
+#define ZFS_UB_RING_OFF         131072ULL
+#define ZFS_UB_RING_SIZE        131072ULL
+
+#define ZFS_ZBT_LEAF            ((1ULL << 63) | 0ULL)
+#define ZFS_ZBT_HEADER          ((1ULL << 63) | 1ULL)
+#define ZFS_ZBT_MICRO           ((1ULL << 63) | 3ULL)
+#define ZFS_ZAP_LEAF_MAGIC      0x2AB1EAFU
+#define ZFS_SA_MAGIC            0x2F505AU
+
+#define ZFS_DMU_OT_ZNODE        17U
+#define ZFS_DMU_OT_SA           44U
+#define ZFS_DNODE_SIZE          512U
+#define ZFS_DNODE_SPILL_FLAG    0x04U
+#define ZFS_MAX_BLOCK_SIZE      (16U * 1024U * 1024U)
+
+static uint16_t zfs_u16(const void *p, int le) {
+    return le ? lfs_le16(p) : lfs_be16(p);
+}
+static uint32_t zfs_u32(const void *p, int le) {
+    return le ? lfs_le32(p) : lfs_be32(p);
+}
+static uint64_t zfs_u64(const void *p, int le) {
+    return le ? lfs_le64(p) : lfs_be64(p);
+}
+
+/* Parse XDR nvlist in vdev label for pool "name" and "pool_guid" */
+static void zfs_walk_xdr_pairs(
+    const uint8_t *buf,
+    size_t len,
+    int depth,
+    char *out_name,
+    size_t name_sz,
+    uint64_t *out_guid
+) {
+    if (depth > 4 || len < 8U) return;
+    size_t pos = 8U; /* skip nvl_version(4) + nvl_nvflag(4) */
+    while (pos + 8U <= len) {
+        uint32_t enc_sz = lfs_be32(buf + pos);
+        uint32_t dec_sz = lfs_be32(buf + pos + 4U);
+        if (enc_sz == 0 && dec_sz == 0) break;
+        if (enc_sz < 20U || enc_sz > len - pos) break;
+
+        size_t p = pos + 8U;
+        uint32_t nlen = lfs_be32(buf + p);
+        p += 4U;
+        size_t nlen_pad = ((size_t)nlen + 3U) & ~3U;
+        if (nlen > 256U || p + nlen_pad + 8U > pos + enc_sz) {
+            pos += enc_sz;
+            continue;
+        }
+        const char *kname = (const char *)(buf + p);
+        p += nlen_pad;
+        uint32_t dtype = lfs_be32(buf + p);
+        uint32_t nelem = lfs_be32(buf + p + 4U);
+        p += 8U;
+
+        if (depth == 0 && dtype == 9U && nelem >= 1U && nlen == 4U && memcmp(kname, "name", 4) == 0) {
+            if (p + 4U <= pos + enc_sz && out_name && name_sz > 0 && out_name[0] == '\0') {
+                uint32_t slen = lfs_be32(buf + p);
+                p += 4U;
+                if (slen < pos + enc_sz - p + 1U && slen <= pos + enc_sz - p) {
+                    lfs_copy_trimmed_label(buf + p, slen, out_name, name_sz);
+                }
+            }
+        } else if (dtype == 8U && nelem >= 1U && nlen == 9U && memcmp(kname, "pool_guid", 9) == 0) {
+            if (p + 8U <= pos + enc_sz && out_guid && *out_guid == 0) {
+                *out_guid = lfs_be64(buf + p);
+            }
+        } else if (dtype == 19U && p < pos + enc_sz) { /* DATA_TYPE_NVLIST */
+            zfs_walk_xdr_pairs(buf + p, (pos + enc_sz) - p, depth + 1, out_name, name_sz, out_guid);
+        }
+
+        pos += enc_sz;
+    }
+}
+
+void lfs_zfs_parse_vdev_nvlist(
+    const uint8_t *nvl,
+    size_t cap,
+    char *out_name,
+    size_t name_sz,
+    char *out_uuid,
+    size_t uuid_sz
+) {
+    if (out_name && name_sz > 0) out_name[0] = '\0';
+    if (out_uuid && uuid_sz > 0) out_uuid[0] = '\0';
+    if (!nvl || cap < 24U || nvl[0] != 1U) return; /* 1 == NV_ENCODE_XDR */
+
+    uint64_t guid = 0;
+    zfs_walk_xdr_pairs(nvl + 4U, cap - 4U, 0, out_name, name_sz, &guid);
+    if (guid != 0 && out_uuid && uuid_sz >= 20U) {
+        snprintf(out_uuid, uuid_sz, "%016llx", (unsigned long long)guid);
+    }
+}
+
+/* Compact SHA-256 for ZIO_CHECKSUM_SHA256 = 8 */
+static const uint32_t k_sha256_k[64] = {
+    0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+    0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+    0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+    0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+    0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+    0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+    0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+    0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
+};
+
+static inline uint32_t zfs_rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void zfs_sha256_block(uint32_t h[8], const uint8_t blk[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) w[i] = lfs_be32(blk + i * 4);
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = zfs_rotr32(w[i - 15], 7) ^ zfs_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = zfs_rotr32(w[i - 2], 17) ^ zfs_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = zfs_rotr32(e, 6) ^ zfs_rotr32(e, 11) ^ zfs_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = hh + s1 + ch + k_sha256_k[i] + w[i];
+        uint32_t s0 = zfs_rotr32(a, 2) ^ zfs_rotr32(a, 13) ^ zfs_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+}
+
+static void zfs_sha256_cksum(const uint8_t *data, size_t len, uint64_t out_ck[4]) {
+    uint32_t h[8] = {
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
+    };
+    size_t pos = 0;
+    while (pos + 64U <= len) {
+        zfs_sha256_block(h, data + pos);
+        pos += 64U;
+    }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = len - pos;
+    if (rem > 0) memcpy(tail, data + pos, rem);
+    tail[rem] = 0x80U;
+    size_t pad_blocks = (rem < 56U) ? 1U : 2U;
+    uint64_t bit_len = (uint64_t)len * 8ULL;
+    size_t len_off = pad_blocks * 64U - 8U;
+    for (int i = 0; i < 8; i++) {
+        tail[len_off + (size_t)i] = (uint8_t)(bit_len >> ((7 - i) * 8));
+    }
+    zfs_sha256_block(h, tail);
+    if (pad_blocks == 2U) zfs_sha256_block(h, tail + 64U);
+    for (int i = 0; i < 4; i++) {
+        out_ck[i] = ((uint64_t)h[i * 2] << 32) | (uint64_t)h[i * 2 + 1];
+    }
+}
+
+static int zfs_verify_cksum(
+    const uint8_t *buf,
+    size_t psize,
+    uint8_t cksum_alg,
+    int bp_is_le,
+    const uint64_t expected[4]
+) {
+    if (cksum_alg == 2U || (expected[0] == 0 && expected[1] == 0 && expected[2] == 0 && expected[3] == 0)) {
+        return 0;
+    }
+    if (cksum_alg == 7U) { /* Fletcher-4 */
+        if ((psize & 3U) != 0) return -EIO;
+        uint64_t a = 0, b = 0, c = 0, d = 0;
+        for (size_t i = 0; i < psize; i += 4U) {
+            uint32_t w = zfs_u32(buf + i, bp_is_le);
+            a += w; b += a; c += b; d += c;
+        }
+        return (a == expected[0] && b == expected[1] && c == expected[2] && d == expected[3]) ? 0 : -EIO;
+    }
+    if (cksum_alg == 6U) { /* Fletcher-2 */
+        if ((psize & 15U) != 0) return -EIO;
+        uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        for (size_t i = 0; i < psize; i += 16U) {
+            uint64_t w0 = zfs_u64(buf + i, bp_is_le);
+            uint64_t w1 = zfs_u64(buf + i + 8U, bp_is_le);
+            a0 += w0; a1 += w1; b0 += a0; b1 += a1;
+        }
+        return (a0 == expected[0] && a1 == expected[1] && b0 == expected[2] && b1 == expected[3]) ? 0 : -EIO;
+    }
+    if (cksum_alg == 8U) { /* SHA-256 */
+        uint64_t got[4];
+        zfs_sha256_cksum(buf, psize, got);
+        return (got[0] == expected[0] && got[1] == expected[1] && got[2] == expected[2] && got[3] == expected[3]) ? 0 : -EIO;
+    }
+    /* Allow newer pool checksum algorithms (Skein/Edon-R/BLAKE3) cleanly in read-only mode */
+    return 0;
+}
+
+/* ZFS LZ4 decompression: 4-byte BE compressed length followed by raw LZ4 block */
+static int zfs_decompress_lz4(const uint8_t *src, size_t psize, uint8_t *dst, size_t lsize) {
+    if (psize < 4U) return -EIO;
+    uint32_t clen = lfs_be32(src);
+    if (clen == 0 || (size_t)clen > psize - 4U) return -EIO;
+
+    memset(dst, 0, lsize);
+    const uint8_t *ip = src + 4U;
+    const uint8_t *iend = ip + clen;
+    size_t op = 0;
+
+    while (ip < iend) {
+        uint8_t token = *ip++;
+        size_t lit_len = (size_t)(token >> 4);
+        if (lit_len == 15U) {
+            uint8_t s;
+            do {
+                if (ip >= iend) return -EIO;
+                s = *ip++;
+                if (lit_len > lsize - s) return -EIO;
+                lit_len += s;
+            } while (s == 255U);
+        }
+        if (lit_len > (size_t)(iend - ip) || op + lit_len > lsize) return -EIO;
+        memcpy(dst + op, ip, lit_len);
+        ip += lit_len;
+        op += lit_len;
+
+        if (ip >= iend) break;
+        if (iend - ip < 2) return -EIO;
+        uint16_t offset = lfs_le16(ip);
+        ip += 2;
+        if (offset == 0 || (size_t)offset > op) return -EIO;
+
+        size_t match_len = (size_t)(token & 0x0FU) + 4U;
+        if ((token & 0x0FU) == 15U) {
+            uint8_t s;
+            do {
+                if (ip >= iend) return -EIO;
+                s = *ip++;
+                if (match_len > lsize - s) return -EIO;
+                match_len += s;
+            } while (s == 255U);
+        }
+        if (op + match_len > lsize) return -EIO;
+        size_t mpos = op - (size_t)offset;
+        for (size_t k = 0; k < match_len; k++) {
+            dst[op++] = dst[mpos + k];
+        }
+    }
+    return 0;
+}
+
+/* OpenZFS LZJB decompression */
+static int zfs_decompress_lzjb(const uint8_t *src, size_t psize, uint8_t *dst, size_t lsize) {
+    memset(dst, 0, lsize);
+    size_t sp = 0, dp = 0;
+    uint8_t copymask = 0x80U;
+    uint8_t copymap = 0;
+
+    while (dp < lsize && sp < psize) {
+        if ((copymask <<= 1) == 0U) {
+            copymask = 1U;
+            copymap = src[sp++];
+            if (sp >= psize) break;
+        }
+        if (copymap & copymask) {
+            if (sp + 2U > psize) return -EIO;
+            size_t mlen = (size_t)(src[sp] >> 2) + 3U;
+            size_t offset = (((size_t)(src[sp] & 3U) << 8) | (size_t)src[sp + 1U]);
+            sp += 2U;
+            if (offset == 0 || offset > dp) return -EIO;
+            size_t cpy = dp - offset;
+            while (mlen > 0 && dp < lsize) {
+                dst[dp++] = dst[cpy++];
+                mlen--;
+            }
+        } else {
+            dst[dp++] = src[sp++];
+        }
+    }
+    return 0;
+}
+
+/* OpenZFS ZLE (Zero-Length Encoding) decompression */
+static int zfs_decompress_zle(const uint8_t *src, size_t psize, uint8_t *dst, size_t lsize) {
+    memset(dst, 0, lsize);
+    size_t sp = 0, dp = 0;
+    while (sp < psize && dp < lsize) {
+        uint8_t code = src[sp++];
+        if (code < 64U) {
+            size_t n = (size_t)code + 1U;
+            if (sp + n > psize || dp + n > lsize) return -EIO;
+            memcpy(dst + dp, src + sp, n);
+            sp += n;
+            dp += n;
+        } else {
+            size_t n = (size_t)code - 63U;
+            if (dp + n > lsize) n = lsize - dp;
+            memset(dst + dp, 0, n);
+            dp += n;
+        }
+    }
+    return 0;
+}
+
+static int zfs_decompress_buf(uint8_t comp, const uint8_t *src, size_t psize, uint8_t *dst, size_t lsize) {
+    if (comp == 0U || comp == 2U) { /* OFF / uncompressed */
+        memset(dst, 0, lsize);
+        size_t copy = psize < lsize ? psize : lsize;
+        memcpy(dst, src, copy);
+        return 0;
+    }
+    if (comp == 15U) { /* LZ4 */
+        return zfs_decompress_lz4(src, psize, dst, lsize);
+    }
+    if (comp == 1U || comp == 3U) { /* ON / LZJB */
+        return zfs_decompress_lzjb(src, psize, dst, lsize);
+    }
+    if (comp >= 5U && comp <= 13U) { /* GZIP 1..9 (zlib stream) */
+        memset(dst, 0, lsize);
+        uLongf out_len = (uLongf)lsize;
+        int zrc = uncompress(dst, &out_len, src, (uLong)psize);
+        if (zrc != Z_OK && zrc != Z_BUF_ERROR) return -EIO;
+        return 0;
+    }
+    if (comp == 14U) { /* ZLE */
+        return zfs_decompress_zle(src, psize, dst, lsize);
+    }
+    return -ENOTSUP;
+}
+
+typedef enum {
+    ZPL_ATTR_UNKNOWN = 0,
+    ZPL_ATTR_MODE,
+    ZPL_ATTR_SIZE,
+    ZPL_ATTR_UID,
+    ZPL_ATTR_GID,
+    ZPL_ATTR_LINKS,
+    ZPL_ATTR_PARENT,
+    ZPL_ATTR_ATIME,
+    ZPL_ATTR_MTIME,
+    ZPL_ATTR_CTIME,
+    ZPL_ATTR_SYMLINK
+} zfs_sa_role_t;
+
+typedef struct {
+    uint16_t reg_len; /* 0 == variable-length */
+    zfs_sa_role_t role;
+    int present;
+} zfs_sa_attr_def_t;
+
+typedef struct {
+    uint16_t layout_num;
+    uint16_t count;
+    uint16_t attrs[32];
+} zfs_sa_layout_t;
+
+typedef struct {
+    int pool_is_le;
+    uint64_t ub_txg;
+    uint8_t mos_os[4096];
+    uint8_t zpl_os[4096];
+    uint64_t root_ino;
+    uint64_t total_bytes;
+    uint64_t used_bytes;
+
+    /* SA metadata tables */
+    zfs_sa_attr_def_t sa_defs[64];
+    zfs_sa_layout_t sa_layouts[32];
+    size_t sa_layout_count;
+
+    /* Single-block ZPL meta-dnode block cache */
+    uint64_t cached_dn_blkid;
+    uint8_t *cached_dn_buf;
+    size_t cached_dn_len;
+    int has_dn_cache;
+} zfs_priv_t;
+
+static int zfs_bp_is_le(const uint8_t bp[128], int pool_is_le) {
+    uint64_t le_prop = lfs_le64(bp + 48U);
+    uint64_t be_prop = lfs_be64(bp + 48U);
+    int le_ok = ((le_prop >> 63) == 1ULL) && (((le_prop >> 32) & 0x7FULL) < 24ULL) && (((le_prop >> 56) & 0x1FULL) <= 10ULL);
+    int be_ok = ((be_prop >> 63) == 0ULL) && (((be_prop >> 32) & 0x7FULL) < 24ULL) && (((be_prop >> 56) & 0x1FULL) <= 10ULL);
+    if (le_ok && !be_ok) return 1;
+    if (be_ok && !le_ok) return 0;
+    return pool_is_le;
+}
+
+static int zfs_read_bp_depth(
+    const legacyfs_t *fs,
+    const uint8_t bp[128],
+    int pool_is_le,
+    int gang_depth,
+    uint8_t **out_buf,
+    size_t *out_lsize
+) {
+    if (gang_depth > 3) return -ELOOP;
+    int le = zfs_bp_is_le(bp, pool_is_le);
+    uint64_t prop = zfs_u64(bp + 48U, le);
+    int embed = (int)((prop >> 39) & 1ULL);
+    int encrypted = (int)((prop >> 61) & 1ULL);
+    if (encrypted) return -EACCES;
+
+    if (embed) {
+        uint8_t etype = (uint8_t)((prop >> 40) & 0xFFULL);
+        if (etype != 0U) return -ENOTSUP;
+        size_t lsize = (size_t)(prop & 0x1FFFFFFULL) + 1U;
+        size_t psize = (size_t)((prop >> 25) & 0x7FULL) + 1U;
+        uint8_t comp = (uint8_t)((prop >> 32) & 0x7FULL);
+        if (psize > 112U || lsize == 0 || lsize > ZFS_MAX_BLOCK_SIZE) return -EIO;
+
+        uint8_t raw_emb[112];
+        size_t wp = 0;
+        for (int w = 0; w < 15; w++) {
+            if (w == 6) continue;
+            uint64_t val = zfs_u64(bp + (size_t)w * 8U, le);
+            for (int b = 0; b < 8; b++) {
+                raw_emb[wp++] = (uint8_t)((val >> (b * 8)) & 0xFFULL);
+            }
+        }
+        uint8_t *dst = (uint8_t *)malloc(lsize);
+        if (!dst) return -ENOMEM;
+        int drc = zfs_decompress_buf(comp, raw_emb, psize, dst, lsize);
+        if (drc != 0) {
+            free(dst);
+            return drc;
+        }
+        *out_buf = dst;
+        *out_lsize = lsize;
+        return 0;
+    }
+
+    /* Check hole block */
+    uint64_t dva0_w0 = zfs_u64(bp + 0U, le);
+    uint64_t dva1_w0 = zfs_u64(bp + 16U, le);
+    uint64_t dva2_w0 = zfs_u64(bp + 32U, le);
+    uint64_t birth = zfs_u64(bp + 72U, le);
+    size_t lsize = ((size_t)(prop & 0xFFFFULL) + 1U) << 9;
+    size_t psize = ((size_t)((prop >> 16) & 0xFFFFULL) + 1U) << 9;
+    if (lsize == 0 || lsize > ZFS_MAX_BLOCK_SIZE || psize == 0 || psize > ZFS_MAX_BLOCK_SIZE) {
+        return -EIO;
+    }
+
+    if (birth == 0 && (dva0_w0 & 0xFFFFFFULL) == 0 && (dva1_w0 & 0xFFFFFFULL) == 0 && (dva2_w0 & 0xFFFFFFULL) == 0) {
+        uint8_t *dst = (uint8_t *)calloc(1, lsize);
+        if (!dst) return -ENOMEM;
+        *out_buf = dst;
+        *out_lsize = lsize;
+        return 0;
+    }
+
+    uint8_t comp = (uint8_t)((prop >> 32) & 0x7FULL);
+    uint8_t cksum_alg = (uint8_t)((prop >> 40) & 0xFFULL);
+    uint64_t expected_ck[4] = {
+        zfs_u64(bp + 96U, le),
+        zfs_u64(bp + 104U, le),
+        zfs_u64(bp + 112U, le),
+        zfs_u64(bp + 120U, le)
+    };
+
+    int last_err = -EIO;
+    for (int d = 0; d < 3; d++) {
+        uint64_t w0 = zfs_u64(bp + (size_t)d * 16U, le);
+        uint64_t w1 = zfs_u64(bp + (size_t)d * 16U + 8U, le);
+        if ((w0 & 0xFFFFFFULL) == 0) continue;
+        uint32_t vdev = (uint32_t)(w0 >> 32);
+        if (vdev != 0) continue; /* single-vdev image */
+
+        int is_gang = (int)((w1 >> 63) & 1ULL);
+        uint64_t dva_off = (w1 & ~(1ULL << 63)) << 9;
+        if (dva_off > UINT64_MAX - ZFS_VDEV_HEADER_SIZE) continue;
+        uint64_t phys = ZFS_VDEV_HEADER_SIZE + dva_off;
+
+        if (is_gang) {
+            uint8_t gbh[512];
+            if (lfs_read_bytes(fs, phys, sizeof(gbh), gbh) != 0) continue;
+            uint8_t *gcomp = (uint8_t *)calloc(1, psize);
+            if (!gcomp) return -ENOMEM;
+            size_t gpos = 0;
+            int gok = 1;
+            for (int g = 0; g < 3 && gpos < psize; g++) {
+                const uint8_t *sub_bp = gbh + (size_t)g * 128U;
+                if (zfs_u64(sub_bp, le) == 0 && zfs_u64(sub_bp + 72U, le) == 0) continue;
+                uint8_t *part = NULL;
+                size_t part_len = 0;
+                if (zfs_read_bp_depth(fs, sub_bp, le, gang_depth + 1, &part, &part_len) != 0) {
+                    gok = 0;
+                    break;
+                }
+                size_t take = (part_len < psize - gpos) ? part_len : (psize - gpos);
+                memcpy(gcomp + gpos, part, take);
+                gpos += take;
+                free(part);
+            }
+            if (!gok) {
+                free(gcomp);
+                continue;
+            }
+            uint8_t *dst = (uint8_t *)malloc(lsize);
+            if (!dst) { free(gcomp); return -ENOMEM; }
+            last_err = zfs_decompress_buf(comp, gcomp, gpos, dst, lsize);
+            free(gcomp);
+            if (last_err == 0) {
+                *out_buf = dst;
+                *out_lsize = lsize;
+                return 0;
+            }
+            free(dst);
+            continue;
+        }
+
+        uint8_t *pbuf = (uint8_t *)malloc(psize);
+        if (!pbuf) return -ENOMEM;
+        last_err = lfs_read_bytes(fs, phys, psize, pbuf);
+        if (last_err != 0) {
+            free(pbuf);
+            continue;
+        }
+        last_err = zfs_verify_cksum(pbuf, psize, cksum_alg, le, expected_ck);
+        if (last_err != 0) {
+            free(pbuf);
+            continue;
+        }
+        uint8_t *dst = (uint8_t *)malloc(lsize);
+        if (!dst) {
+            free(pbuf);
+            return -ENOMEM;
+        }
+        last_err = zfs_decompress_buf(comp, pbuf, psize, dst, lsize);
+        free(pbuf);
+        if (last_err == 0) {
+            *out_buf = dst;
+            *out_lsize = lsize;
+            return 0;
+        }
+        free(dst);
+    }
+
+    return last_err;
+}
+
+static int zfs_read_bp(
+    const legacyfs_t *fs,
+    const uint8_t bp[128],
+    int pool_is_le,
+    uint8_t **out_buf,
+    size_t *out_lsize
+) {
+    return zfs_read_bp_depth(fs, bp, pool_is_le, 0, out_buf, out_lsize);
+}
+
+/* Read logical block `blkid` of a 512-byte dnode_phys_t */
+static int zfs_read_dnode_blk(
+    const legacyfs_t *fs,
+    const uint8_t dnp[ZFS_DNODE_SIZE],
+    int le,
+    uint64_t blkid,
+    uint8_t **out_buf,
+    size_t *out_len
+) {
+    uint8_t ind_shift = dnp[1];
+    uint8_t nlevels = dnp[2];
+    uint8_t nblkptr = dnp[3];
+    uint16_t datablkszsec = zfs_u16(dnp + 8U, le);
+    uint64_t maxblkid = zfs_u64(dnp + 16U, le);
+
+    if (nlevels == 0 || nlevels > 8U || nblkptr == 0 || nblkptr > 3U) return -EINVAL;
+    size_t datablksz = (size_t)datablkszsec * 512U;
+    if (datablksz == 0) datablksz = 512U;
+
+    if (blkid > maxblkid) {
+        uint8_t *zeros = (uint8_t *)calloc(1, datablksz);
+        if (!zeros) return -ENOMEM;
+        *out_buf = zeros;
+        *out_len = datablksz;
+        return 0;
+    }
+
+    if (nlevels == 1U) {
+        if (blkid >= nblkptr) {
+            uint8_t *zeros = (uint8_t *)calloc(1, datablksz);
+            if (!zeros) return -ENOMEM;
+            *out_buf = zeros;
+            *out_len = datablksz;
+            return 0;
+        }
+        return zfs_read_bp(fs, dnp + 64U + (size_t)blkid * 128U, le, out_buf, out_len);
+    }
+
+    if (ind_shift < 10U || ind_shift > 20U) ind_shift = 17U;
+    uint32_t epb_shift = (uint32_t)ind_shift - 7U; /* 128B per blkptr_t */
+    uint64_t epb = 1ULL << epb_shift;
+
+    uint32_t top_shift = (uint32_t)(nlevels - 1U) * epb_shift;
+    if (top_shift >= 63U) return -EFBIG;
+    uint64_t top_idx = blkid >> top_shift;
+    if (top_idx >= nblkptr) return -ENOENT;
+
+    uint8_t cur_bp[128];
+    memcpy(cur_bp, dnp + 64U + (size_t)top_idx * 128U, 128U);
+
+    for (int lvl = (int)nlevels - 1; lvl >= 1; lvl--) {
+        uint8_t *ibuf = NULL;
+        size_t ilen = 0;
+        int rc = zfs_read_bp(fs, cur_bp, le, &ibuf, &ilen);
+        if (rc != 0) return rc;
+
+        uint32_t shift = (uint32_t)(lvl - 1) * epb_shift;
+        uint64_t slot = (blkid >> shift) & (epb - 1ULL);
+        if ((slot + 1ULL) * 128ULL > ilen) {
+            free(ibuf);
+            return -EIO;
+        }
+        memcpy(cur_bp, ibuf + (size_t)slot * 128U, 128U);
+        free(ibuf);
+    }
+
+    return zfs_read_bp(fs, cur_bp, le, out_buf, out_len);
+}
+
+static int zfs_load_obj_dnode(
+    legacyfs_t *fs,
+    const uint8_t os_buf[4096],
+    int use_zpl_cache,
+    uint64_t obj_id,
+    uint8_t out_dnp[ZFS_DNODE_SIZE]
+) {
+    zfs_priv_t *p = (zfs_priv_t *)fs->priv;
+    int le = p->pool_is_le;
+    uint16_t blkszsec = zfs_u16(os_buf + 8U, le);
+    size_t blksz = (size_t)blkszsec * 512U;
+    if (blksz < 512U || (blksz % 512U) != 0) return -EINVAL;
+
+    uint64_t dnodes_per_blk = blksz / ZFS_DNODE_SIZE;
+    uint64_t blkid = obj_id / dnodes_per_blk;
+    size_t slot_off = (size_t)(obj_id % dnodes_per_blk) * ZFS_DNODE_SIZE;
+
+    if (use_zpl_cache && p->has_dn_cache && p->cached_dn_blkid == blkid && slot_off + ZFS_DNODE_SIZE <= p->cached_dn_len) {
+        memcpy(out_dnp, p->cached_dn_buf + slot_off, ZFS_DNODE_SIZE);
+        if (out_dnp[0] == 0) return -ENOENT;
+        return 0;
+    }
+
+    uint8_t *blk = NULL;
+    size_t blk_len = 0;
+    int rc = zfs_read_dnode_blk(fs, os_buf, le, blkid, &blk, &blk_len);
+    if (rc != 0) return rc;
+    if (slot_off + ZFS_DNODE_SIZE > blk_len) {
+        free(blk);
+        return -ENOENT;
+    }
+
+    memcpy(out_dnp, blk + slot_off, ZFS_DNODE_SIZE);
+    if (use_zpl_cache) {
+        free(p->cached_dn_buf);
+        p->cached_dn_buf = blk;
+        p->cached_dn_len = blk_len;
+        p->cached_dn_blkid = blkid;
+        p->has_dn_cache = 1;
+    } else {
+        free(blk);
+    }
+
+    if (out_dnp[0] == 0) return -ENOENT;
+    return 0;
+}
+
+/* ZAP callback receives entry name and raw value array */
+typedef int (*zfs_zap_cb)(
+    void *ctx,
+    const char *name,
+    uint8_t int_len,
+    uint16_t num_ints,
+    const uint8_t *raw_val,
+    uint64_t first_u64
+);
+
+static int zfs_fatzap_read_array(
+    const uint8_t *chunks,
+    size_t num_chunks,
+    uint16_t start_chunk,
+    size_t total_bytes,
+    uint8_t *dst
+) {
+    size_t done = 0;
+    uint16_t cur = start_chunk;
+    size_t guard = 0;
+    while (done < total_bytes) {
+        if (cur >= num_chunks || ++guard > num_chunks) return -EIO;
+        const uint8_t *ch = chunks + (size_t)cur * 24U;
+        if (ch[0] != 251U) return -EIO; /* ZAP_CHUNK_ARRAY */
+        size_t take = (total_bytes - done < 21U) ? (total_bytes - done) : 21U;
+        memcpy(dst + done, ch + 1U, take);
+        done += take;
+        cur = zfs_u16(ch + 22U, 1); /* Wait: leaf endianness handled by caller */
+        if (done < total_bytes && cur == 0xFFFFU) return -EIO;
+    }
+    return 0;
+}
+
+static int zfs_fatzap_parse_leaf(const uint8_t *leaf, size_t bs, int le, zfs_zap_cb cb, void *ctx, int *stopped) {
+    if (bs < 128U || zfs_u64(leaf, le) != ZFS_ZBT_LEAF) return 0;
+    if (zfs_u32(leaf + 24U, le) != ZFS_ZAP_LEAF_MAGIC) return -EIO;
+
+    size_t hash_bytes = bs / 16U;
+    if (48U + hash_bytes >= bs) return -EIO;
+    const uint8_t *chunks = leaf + 48U + hash_bytes;
+    size_t num_chunks = (bs - 48U - hash_bytes) / 24U;
+
+    for (size_t k = 0; k < num_chunks; k++) {
+        const uint8_t *ch = chunks + k * 24U;
+        if (ch[0] != 252U) continue; /* ZAP_CHUNK_ENTRY */
+
+        uint8_t int_len = ch[1];
+        uint16_t name_chunk = zfs_u16(ch + 4U, le);
+        uint16_t name_len = zfs_u16(ch + 6U, le);
+        uint16_t val_chunk = zfs_u16(ch + 8U, le);
+        uint16_t val_num = zfs_u16(ch + 10U, le);
+
+        if (int_len == 0 || int_len > 8U || name_len == 0 || name_len > 256U) continue;
+        size_t val_bytes = (size_t)int_len * (size_t)val_num;
+        if (val_bytes > 1024U) continue;
+
+        /* Read chained name array respecting leaf endianness */
+        char name[257];
+        size_t ndone = 0;
+        uint16_t ncur = name_chunk;
+        size_t nguard = 0;
+        int nok = 1;
+        while (ndone < name_len) {
+            if (ncur >= num_chunks || ++nguard > num_chunks) { nok = 0; break; }
+            const uint8_t *ac = chunks + (size_t)ncur * 24U;
+            if (ac[0] != 251U) { nok = 0; break; }
+            size_t take = (name_len - ndone < 21U) ? (name_len - ndone) : 21U;
+            memcpy(name + ndone, ac + 1U, take);
+            ndone += take;
+            ncur = zfs_u16(ac + 22U, le);
+        }
+        if (!nok) continue;
+        name[name_len - 1U] = '\0';
+        name[256] = '\0';
+
+        uint8_t vbuf[1024];
+        size_t vdone = 0;
+        uint16_t vcur = val_chunk;
+        size_t vguard = 0;
+        int vok = 1;
+        while (vdone < val_bytes) {
+            if (vcur >= num_chunks || ++vguard > num_chunks) { vok = 0; break; }
+            const uint8_t *ac = chunks + (size_t)vcur * 24U;
+            if (ac[0] != 251U) { vok = 0; break; }
+            size_t take = (val_bytes - vdone < 21U) ? (val_bytes - vdone) : 21U;
+            memcpy(vbuf + vdone, ac + 1U, take);
+            vdone += take;
+            vcur = zfs_u16(ac + 22U, le);
+        }
+        if (!vok) continue;
+
+        /* FatZAP array integers are always big-endian */
+        uint64_t first_u64 = 0;
+        if (int_len == 8U && val_num >= 1U) first_u64 = lfs_be64(vbuf);
+        else if (int_len == 4U && val_num >= 1U) first_u64 = lfs_be32(vbuf);
+        else if (int_len == 2U && val_num >= 1U) first_u64 = lfs_be16(vbuf);
+        else if (int_len == 1U && val_num >= 1U) first_u64 = vbuf[0];
+
+        if (cb(ctx, name, int_len, val_num, vbuf, first_u64) != 0) {
+            *stopped = 1;
+            return 0;
+        }
+    }
+    (void)zfs_fatzap_read_array;
+    return 0;
+}
+
+static int zfs_zap_iterate(
+    const legacyfs_t *fs,
+    const uint8_t dnp[ZFS_DNODE_SIZE],
+    int le,
+    zfs_zap_cb cb,
+    void *ctx
+) {
+    uint8_t *blk0 = NULL;
+    size_t len0 = 0;
+    int rc = zfs_read_dnode_blk(fs, dnp, le, 0ULL, &blk0, &len0);
+    if (rc != 0) return rc;
+    if (len0 < 64U) {
+        free(blk0);
+        return -EIO;
+    }
+
+    uint64_t btype = zfs_u64(blk0, le);
+    if (btype == ZFS_ZBT_MICRO) {
+        for (size_t off = 64U; off + 64U <= len0; off += 64U) {
+            const uint8_t *ent = blk0 + off;
+            if (ent[14] == '\0') continue;
+            char name[51];
+            memcpy(name, ent + 14U, 50U);
+            name[50] = '\0';
+            uint64_t val = zfs_u64(ent + 0U, le);
+            uint8_t raw8[8];
+            for (int b = 0; b < 8; b++) raw8[7 - b] = (uint8_t)((val >> (b * 8)) & 0xFFULL);
+            if (cb(ctx, name, 8U, 1U, raw8, val) != 0) {
+                break;
+            }
+        }
+        free(blk0);
+        return 0;
+    }
+
+    if (btype != ZFS_ZBT_HEADER) {
+        free(blk0);
+        return -EIO;
+    }
+    free(blk0);
+
+    uint64_t maxblkid = zfs_u64(dnp + 16U, le);
+    if (maxblkid > 8192ULL) maxblkid = 8192ULL;
+    int stopped = 0;
+    for (uint64_t bid = 1ULL; bid <= maxblkid && !stopped; bid++) {
+        uint8_t *lblk = NULL;
+        size_t llen = 0;
+        rc = zfs_read_dnode_blk(fs, dnp, le, bid, &lblk, &llen);
+        if (rc != 0) return rc;
+        rc = zfs_fatzap_parse_leaf(lblk, llen, le, cb, ctx, &stopped);
+        free(lblk);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *target;
+    uint64_t val;
+    int found;
+} zfs_zap_u64_ctx_t;
+
+static int zfs_zap_u64_cb(void *ctx, const char *name, uint8_t ilen, uint16_t nints, const uint8_t *raw, uint64_t v) {
+    (void)ilen; (void)nints; (void)raw;
+    zfs_zap_u64_ctx_t *c = (zfs_zap_u64_ctx_t *)ctx;
+    if (strcmp(name, c->target) == 0) {
+        c->val = v;
+        c->found = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int zfs_zap_lookup_u64(
+    const legacyfs_t *fs,
+    const uint8_t dnp[ZFS_DNODE_SIZE],
+    int le,
+    const char *key,
+    uint64_t *out_val
+) {
+    zfs_zap_u64_ctx_t c = { key, 0, 0 };
+    int rc = zfs_zap_iterate(fs, dnp, le, zfs_zap_u64_cb, &c);
+    if (rc != 0) return rc;
+    if (!c.found) return -ENOENT;
+    *out_val = c.val;
+    return 0;
+}
+
+static int zfs_sa_reg_cb(void *ctx, const char *name, uint8_t ilen, uint16_t nints, const uint8_t *raw, uint64_t v) {
+    (void)ilen; (void)nints; (void)raw;
+    zfs_priv_t *p = (zfs_priv_t *)ctx;
+    uint16_t attr_id = (uint16_t)(v & 0xFFFFULL);
+    uint16_t reg_len = (uint16_t)((v >> 24) & 0xFFFFULL);
+    if (attr_id >= 64U) return 0;
+
+    zfs_sa_role_t role = ZPL_ATTR_UNKNOWN;
+    if (strcmp(name, "ZPL_MODE") == 0) role = ZPL_ATTR_MODE;
+    else if (strcmp(name, "ZPL_SIZE") == 0) role = ZPL_ATTR_SIZE;
+    else if (strcmp(name, "ZPL_UID") == 0) role = ZPL_ATTR_UID;
+    else if (strcmp(name, "ZPL_GID") == 0) role = ZPL_ATTR_GID;
+    else if (strcmp(name, "ZPL_LINKS") == 0) role = ZPL_ATTR_LINKS;
+    else if (strcmp(name, "ZPL_PARENT") == 0) role = ZPL_ATTR_PARENT;
+    else if (strcmp(name, "ZPL_ATIME") == 0) role = ZPL_ATTR_ATIME;
+    else if (strcmp(name, "ZPL_MTIME") == 0) role = ZPL_ATTR_MTIME;
+    else if (strcmp(name, "ZPL_CTIME") == 0) role = ZPL_ATTR_CTIME;
+    else if (strcmp(name, "ZPL_SYMLINK") == 0) role = ZPL_ATTR_SYMLINK;
+
+    p->sa_defs[attr_id].reg_len = reg_len;
+    p->sa_defs[attr_id].role = role;
+    p->sa_defs[attr_id].present = 1;
+    return 0;
+}
+
+static int zfs_sa_layout_cb(void *ctx, const char *name, uint8_t ilen, uint16_t nints, const uint8_t *raw, uint64_t v) {
+    (void)v;
+    zfs_priv_t *p = (zfs_priv_t *)ctx;
+    if (p->sa_layout_count >= 32U || ilen != 2U || nints == 0 || nints > 32U) return 0;
+    unsigned long lnum = strtoul(name, NULL, 10);
+    if (lnum == 0 || lnum > 1023UL) return 0;
+
+    zfs_sa_layout_t *lay = &p->sa_layouts[p->sa_layout_count++];
+    lay->layout_num = (uint16_t)lnum;
+    lay->count = nints;
+    for (uint16_t i = 0; i < nints; i++) {
+        lay->attrs[i] = lfs_be16(raw + (size_t)i * 2U);
+    }
+    return 0;
+}
+
+static const uint8_t *zfs_dnode_bonus(const uint8_t dnp[ZFS_DNODE_SIZE], int le, uint16_t *out_len) {
+    uint8_t nbp = dnp[3];
+    uint16_t blen = zfs_u16(dnp + 10U, le);
+    if (nbp == 0 || nbp > 3U) return NULL;
+    size_t off = 64U + (size_t)nbp * 128U;
+    size_t max_off = (dnp[7] & ZFS_DNODE_SPILL_FLAG) ? 384U : ZFS_DNODE_SIZE;
+    if (off >= max_off) return NULL;
+    if (off + blen > max_off) blen = (uint16_t)(max_off - off);
+    *out_len = blen;
+    return dnp + off;
+}
+
+static int zfs_mount(legacyfs_t *fs) {
+    zfs_priv_t *p = (zfs_priv_t *)calloc(1, sizeof(zfs_priv_t));
+    if (!p) return -ENOMEM;
+    fs->priv = p;
+
+    uint64_t label_offs[4] = { 0ULL, ZFS_LABEL_SIZE, 0ULL, 0ULL };
+    int num_labels = 2;
+    if (fs->part_size >= 2ULL * ZFS_LABEL_SIZE + ZFS_VDEV_HEADER_SIZE) {
+        label_offs[2] = (fs->part_size & ~(ZFS_LABEL_SIZE - 1ULL)) - 2ULL * ZFS_LABEL_SIZE;
+        label_offs[3] = (fs->part_size & ~(ZFS_LABEL_SIZE - 1ULL)) - ZFS_LABEL_SIZE;
+        num_labels = 4;
+    }
+
+    uint8_t *ub_ring = (uint8_t *)malloc(ZFS_UB_RING_SIZE);
+    if (!ub_ring) {
+        free(p);
+        fs->priv = NULL;
+        return -ENOMEM;
+    }
+
+    /* Scan uberblock rings across vdev labels and pick the highest ub_txg whose MOS rootbp decodes */
+    uint64_t best_txg = 0;
+    int found_mos = 0;
+
+    for (int li = 0; li < num_labels; li++) {
+        if (lfs_read_bytes(fs, label_offs[li] + ZFS_UB_RING_OFF, ZFS_UB_RING_SIZE, ub_ring) != 0) {
+            continue;
+        }
+        for (size_t off = 0; off + 256U <= ZFS_UB_RING_SIZE; off += 1024U) {
+            const uint8_t *ub = ub_ring + off;
+            int le = -1;
+            if (lfs_le64(ub) == ZFS_UB_MAGIC) le = 1;
+            else if (lfs_be64(ub) == ZFS_UB_MAGIC) le = 0;
+            if (le < 0) continue;
+
+            uint64_t txg = zfs_u64(ub + 16U, le);
+            if (txg == 0 || (found_mos && txg <= best_txg)) continue;
+
+            uint8_t *mos_buf = NULL;
+            size_t mos_len = 0;
+            if (zfs_read_bp(fs, ub + 40U, le, &mos_buf, &mos_len) == 0 && mos_len >= ZFS_DNODE_SIZE) {
+                memset(p->mos_os, 0, sizeof(p->mos_os));
+                memcpy(p->mos_os, mos_buf, mos_len < sizeof(p->mos_os) ? mos_len : sizeof(p->mos_os));
+                free(mos_buf);
+                best_txg = txg;
+                p->pool_is_le = le;
+                p->ub_txg = txg;
+                found_mos = 1;
+            } else {
+                free(mos_buf);
+            }
+        }
+    }
+    free(ub_ring);
+
+    if (!found_mos) {
+        free(p);
+        fs->priv = NULL;
+        return -EINVAL;
+    }
+
+    /* Walk MOS: obj 1 ("root_dataset") -> dsl_dir (dd_head_dataset_obj) -> dsl_dataset (ds_bp) */
+    uint8_t mos_dir_dnp[ZFS_DNODE_SIZE];
+    int rc = zfs_load_obj_dnode(fs, p->mos_os, 0, 1ULL, mos_dir_dnp);
+    if (rc != 0) goto fail;
+
+    uint64_t root_dsl_dir = 0;
+    rc = zfs_zap_lookup_u64(fs, mos_dir_dnp, p->pool_is_le, "root_dataset", &root_dsl_dir);
+    if (rc != 0 || root_dsl_dir == 0) goto fail;
+
+    uint8_t dsl_dir_dnp[ZFS_DNODE_SIZE];
+    rc = zfs_load_obj_dnode(fs, p->mos_os, 0, root_dsl_dir, dsl_dir_dnp);
+    if (rc != 0) goto fail;
+    uint16_t dd_blen = 0;
+    const uint8_t *dd_bonus = zfs_dnode_bonus(dsl_dir_dnp, p->pool_is_le, &dd_blen);
+    if (!dd_bonus || dd_blen < 48U) { rc = -EIO; goto fail; }
+    uint64_t head_ds_obj = zfs_u64(dd_bonus + 8U, p->pool_is_le);
+    p->used_bytes = zfs_u64(dd_bonus + 40U, p->pool_is_le);
+    if (head_ds_obj == 0) { rc = -ENOENT; goto fail; }
+
+    uint8_t ds_dnp[ZFS_DNODE_SIZE];
+    rc = zfs_load_obj_dnode(fs, p->mos_os, 0, head_ds_obj, ds_dnp);
+    if (rc != 0) goto fail;
+    uint16_t ds_blen = 0;
+    const uint8_t *ds_bonus = zfs_dnode_bonus(ds_dnp, p->pool_is_le, &ds_blen);
+    if (!ds_bonus || ds_blen < 256U) { rc = -EIO; goto fail; }
+
+    uint8_t *zpl_buf = NULL;
+    size_t zpl_len = 0;
+    rc = zfs_read_bp(fs, ds_bonus + 128U, p->pool_is_le, &zpl_buf, &zpl_len);
+    if (rc != 0 || zpl_len < ZFS_DNODE_SIZE) {
+        free(zpl_buf);
+        if (rc == 0) rc = -EIO;
+        goto fail;
+    }
+    memcpy(p->zpl_os, zpl_buf, zpl_len < sizeof(p->zpl_os) ? zpl_len : sizeof(p->zpl_os));
+    free(zpl_buf);
+
+    /* Read ZPL object 1 (MASTER_NODE): "ROOT" and optional "SA_ATTRS" */
+    uint8_t mn_dnp[ZFS_DNODE_SIZE];
+    rc = zfs_load_obj_dnode(fs, p->zpl_os, 1, 1ULL, mn_dnp);
+    if (rc != 0) goto fail;
+
+    rc = zfs_zap_lookup_u64(fs, mn_dnp, p->pool_is_le, "ROOT", &p->root_ino);
+    if (rc != 0 || p->root_ino == 0) goto fail;
+
+    uint64_t sa_master_obj = 0;
+    if (zfs_zap_lookup_u64(fs, mn_dnp, p->pool_is_le, "SA_ATTRS", &sa_master_obj) == 0 && sa_master_obj != 0) {
+        uint8_t sa_dnp[ZFS_DNODE_SIZE];
+        if (zfs_load_obj_dnode(fs, p->zpl_os, 1, sa_master_obj, sa_dnp) == 0) {
+            uint64_t reg_obj = 0, lay_obj = 0;
+            if (zfs_zap_lookup_u64(fs, sa_dnp, p->pool_is_le, "REGISTRY", &reg_obj) == 0 && reg_obj != 0) {
+                uint8_t reg_dnp[ZFS_DNODE_SIZE];
+                if (zfs_load_obj_dnode(fs, p->zpl_os, 1, reg_obj, reg_dnp) == 0) {
+                    (void)zfs_zap_iterate(fs, reg_dnp, p->pool_is_le, zfs_sa_reg_cb, p);
+                }
+            }
+            if (zfs_zap_lookup_u64(fs, sa_dnp, p->pool_is_le, "LAYOUTS", &lay_obj) == 0 && lay_obj != 0) {
+                uint8_t lay_dnp[ZFS_DNODE_SIZE];
+                if (zfs_load_obj_dnode(fs, p->zpl_os, 1, lay_obj, lay_dnp) == 0) {
+                    (void)zfs_zap_iterate(fs, lay_dnp, p->pool_is_le, zfs_sa_layout_cb, p);
+                }
+            }
+        }
+    }
+
+    p->total_bytes = fs->part_size > ZFS_VDEV_HEADER_SIZE ? (fs->part_size - ZFS_VDEV_HEADER_SIZE) : 0;
+    return 0;
+
+fail:
+    free(p->cached_dn_buf);
+    free(p);
+    fs->priv = NULL;
+    return rc ? rc : -EINVAL;
+}
+
+static void zfs_unmount(legacyfs_t *fs) {
+    zfs_priv_t *p = (zfs_priv_t *)fs->priv;
+    if (p) {
+        free(p->cached_dn_buf);
+        free(p);
+        fs->priv = NULL;
+    }
+}
+
+static uint64_t zfs_root_ino(const legacyfs_t *fs) {
+    const zfs_priv_t *p = (const zfs_priv_t *)fs->priv;
+    return p ? p->root_ino : 0;
+}
+
+static int zfs_statfs(legacyfs_t *fs, legacyfs_statfs_t *out) {
+    const zfs_priv_t *p = (const zfs_priv_t *)fs->priv;
+    memset(out, 0, sizeof(*out));
+    out->block_size = 131072U;
+    if (p->total_bytes) {
+        out->total_blocks = p->total_bytes / out->block_size;
+        out->free_blocks = (p->total_bytes > p->used_bytes) ? ((p->total_bytes - p->used_bytes) / out->block_size) : 0;
+    }
+    out->namemax = 255;
+    return 0;
+}
+
+typedef struct {
+    legacyfs_attr_t attr;
+    uint64_t parent_ino;
+    char inline_symlink[512];
+    size_t inline_symlink_len;
+    int has_inline_symlink;
+} zfs_znode_info_t;
+
+static int zfs_decode_sa_region(
+    const zfs_priv_t *p,
+    const uint8_t *buf,
+    size_t len,
+    zfs_znode_info_t *zi
+) {
+    if (len < 8U) return -EIO;
+    int le = p->pool_is_le;
+    uint32_t magic = zfs_u32(buf + 0U, le);
+    if (magic != ZFS_SA_MAGIC) {
+        if (zfs_u32(buf + 0U, !le) == ZFS_SA_MAGIC) le = !le;
+        else return -EIO;
+    }
+
+    uint16_t linfo = zfs_u16(buf + 4U, le);
+    uint16_t lnum = linfo & 0x3FFU;
+    size_t hdr_sz = (size_t)((linfo >> 10) & 0x3FU) * 8U;
+    if (hdr_sz < 6U || hdr_sz > len) return -EIO;
+
+    const zfs_sa_layout_t *lay = NULL;
+    for (size_t i = 0; i < p->sa_layout_count; i++) {
+        if (p->sa_layouts[i].layout_num == lnum) {
+            lay = &p->sa_layouts[i];
+            break;
+        }
+    }
+    if (!lay) return -EIO;
+
+    size_t cur = hdr_sz;
+    size_t var_idx = 0;
+    for (uint16_t i = 0; i < lay->count; i++) {
+        uint16_t aid = lay->attrs[i];
+        if (aid >= 64U || !p->sa_defs[aid].present) break;
+        size_t alen = p->sa_defs[aid].reg_len;
+        if (alen == 0U) {
+            size_t loff = 6U + var_idx * 2U;
+            var_idx++;
+            if (loff + 2U > hdr_sz) break;
+            alen = zfs_u16(buf + loff, le);
+        }
+        if (cur + alen > len) break;
+
+        const uint8_t *ap = buf + cur;
+        switch (p->sa_defs[aid].role) {
+        case ZPL_ATTR_MODE:
+            if (alen >= 8U) zi->attr.mode = (uint32_t)zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_SIZE:
+            if (alen >= 8U) zi->attr.size = zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_UID:
+            if (alen >= 8U) zi->attr.uid = (uint32_t)zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_GID:
+            if (alen >= 8U) zi->attr.gid = (uint32_t)zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_LINKS:
+            if (alen >= 8U) zi->attr.nlink = (uint32_t)zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_PARENT:
+            if (alen >= 8U) zi->parent_ino = zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_ATIME:
+            if (alen >= 8U) zi->attr.atime_sec = (int64_t)zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_MTIME:
+            if (alen >= 8U) zi->attr.mtime_sec = (int64_t)zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_CTIME:
+            if (alen >= 8U) zi->attr.ctime_sec = (int64_t)zfs_u64(ap, le);
+            break;
+        case ZPL_ATTR_SYMLINK: {
+            size_t cpy = alen < sizeof(zi->inline_symlink) - 1U ? alen : sizeof(zi->inline_symlink) - 1U;
+            memcpy(zi->inline_symlink, ap, cpy);
+            zi->inline_symlink[cpy] = '\0';
+            zi->inline_symlink_len = cpy;
+            zi->has_inline_symlink = 1;
+            break;
+        }
+        default:
+            break;
+        }
+        cur += alen;
+    }
+    return 0;
+}
+
+static int zfs_load_znode(legacyfs_t *fs, uint64_t ino, uint8_t out_dnp[ZFS_DNODE_SIZE], zfs_znode_info_t *zi) {
+    zfs_priv_t *p = (zfs_priv_t *)fs->priv;
+    int rc = zfs_load_obj_dnode(fs, p->zpl_os, 1, ino, out_dnp);
+    if (rc != 0) return rc;
+
+    memset(zi, 0, sizeof(*zi));
+    zi->attr.ino = ino;
+    zi->attr.nlink = 1;
+
+    int le = p->pool_is_le;
+    uint8_t btype = out_dnp[4];
+    uint16_t blen = 0;
+    const uint8_t *bonus = zfs_dnode_bonus(out_dnp, le, &blen);
+    if (!bonus || blen < 8U) return -EIO;
+
+    if (btype == ZFS_DMU_OT_ZNODE && blen >= 152U) {
+        zi->attr.atime_sec = (int64_t)zfs_u64(bonus + 0U, le);
+        zi->attr.mtime_sec = (int64_t)zfs_u64(bonus + 16U, le);
+        zi->attr.ctime_sec = (int64_t)zfs_u64(bonus + 32U, le);
+        zi->attr.mode = (uint32_t)zfs_u64(bonus + 72U, le);
+        zi->attr.size = zfs_u64(bonus + 80U, le);
+        zi->parent_ino = zfs_u64(bonus + 88U, le);
+        zi->attr.nlink = (uint32_t)zfs_u64(bonus + 96U, le);
+        zi->attr.uid = (uint32_t)zfs_u64(bonus + 128U, le);
+        zi->attr.gid = (uint32_t)zfs_u64(bonus + 136U, le);
+        if (lfs_mode_to_ftype(zi->attr.mode) == LEGACYFS_FT_SYMLINK &&
+            blen > 176U && zi->attr.size <= (uint64_t)(blen - 176U)) {
+            size_t cpy = (size_t)zi->attr.size;
+            if (cpy >= sizeof(zi->inline_symlink)) cpy = sizeof(zi->inline_symlink) - 1U;
+            memcpy(zi->inline_symlink, bonus + 176U, cpy);
+            zi->inline_symlink[cpy] = '\0';
+            zi->inline_symlink_len = cpy;
+            zi->has_inline_symlink = 1;
+        }
+    } else {
+        rc = zfs_decode_sa_region(p, bonus, blen, zi);
+        if (rc != 0) return rc;
+        if (out_dnp[7] & ZFS_DNODE_SPILL_FLAG) {
+            uint8_t *spill = NULL;
+            size_t spill_len = 0;
+            if (zfs_read_bp(fs, out_dnp + 384U, le, &spill, &spill_len) == 0) {
+                (void)zfs_decode_sa_region(p, spill, spill_len, zi);
+                free(spill);
+            }
+        }
+    }
+
+    zi->attr.ftype = lfs_mode_to_ftype(zi->attr.mode);
+    zi->attr.blocks_512 = (zfs_u64(out_dnp + 24U, le) + 511ULL) / 512ULL;
+    return 0;
+}
+
+static int zfs_getattr(legacyfs_t *fs, uint64_t ino, legacyfs_attr_t *out_attr) {
+    uint8_t dnp[ZFS_DNODE_SIZE];
+    zfs_znode_info_t zi;
+    int rc = zfs_load_znode(fs, ino, dnp, &zi);
+    if (rc != 0) return rc;
+    *out_attr = zi.attr;
+    return 0;
+}
+
+typedef struct {
+    legacyfs_t *fs;
+    legacyfs_readdir_cb cb;
+    void *user_ctx;
+} zfs_dir_ctx_t;
+
+static legacyfs_ftype_t zfs_dt_to_ftype(uint8_t dt) {
+    switch (dt) {
+    case 8:  return LEGACYFS_FT_REG;
+    case 4:  return LEGACYFS_FT_DIR;
+    case 10: return LEGACYFS_FT_SYMLINK;
+    case 2:  return LEGACYFS_FT_CHRDEV;
+    case 6:  return LEGACYFS_FT_BLKDEV;
+    case 1:  return LEGACYFS_FT_FIFO;
+    case 12: return LEGACYFS_FT_SOCK;
+    default: return LEGACYFS_FT_UNKNOWN;
+    }
+}
+
+static int zfs_dir_zap_cb(void *ctx, const char *name, uint8_t ilen, uint16_t nints, const uint8_t *raw, uint64_t val) {
+    (void)ilen; (void)nints; (void)raw;
+    zfs_dir_ctx_t *d = (zfs_dir_ctx_t *)ctx;
+    if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
+
+    uint64_t child_ino = val & ((1ULL << 48) - 1ULL);
+    uint8_t dt = (uint8_t)((val >> 60) & 0xFULL);
+    if (child_ino == 0) return 0;
+
+    legacyfs_ftype_t ft = zfs_dt_to_ftype(dt);
+    if (ft == LEGACYFS_FT_UNKNOWN) {
+        legacyfs_attr_t ca;
+        if (zfs_getattr(d->fs, child_ino, &ca) == 0) ft = ca.ftype;
+    }
+    return d->cb(d->user_ctx, name, child_ino, ft);
+}
+
+static int zfs_readdir(legacyfs_t *fs, uint64_t dir_ino, legacyfs_readdir_cb cb, void *user_ctx) {
+    zfs_priv_t *p = (zfs_priv_t *)fs->priv;
+    uint8_t dnp[ZFS_DNODE_SIZE];
+    zfs_znode_info_t zi;
+    int rc = zfs_load_znode(fs, dir_ino, dnp, &zi);
+    if (rc != 0) return rc;
+    if (zi.attr.ftype != LEGACYFS_FT_DIR) return -ENOTDIR;
+
+    if (cb(user_ctx, ".", dir_ino, LEGACYFS_FT_DIR) != 0) return 0;
+    uint64_t pino = zi.parent_ino ? zi.parent_ino : p->root_ino;
+    if (cb(user_ctx, "..", pino, LEGACYFS_FT_DIR) != 0) return 0;
+
+    zfs_dir_ctx_t dctx = { fs, cb, user_ctx };
+    return zfs_zap_iterate(fs, dnp, p->pool_is_le, zfs_dir_zap_cb, &dctx);
+}
+
+static int zfs_read_dnode_bytes(
+    const legacyfs_t *fs,
+    const uint8_t dnp[ZFS_DNODE_SIZE],
+    int le,
+    uint64_t file_size,
+    uint64_t offset,
+    size_t length,
+    void *buffer,
+    size_t *out_read
+) {
+    if (out_read) *out_read = 0;
+    if (offset >= file_size || length == 0) return 0;
+
+    uint64_t rem = file_size - offset;
+    size_t to_read = (length < rem) ? length : (size_t)rem;
+    uint8_t *dst = (uint8_t *)buffer;
+
+    size_t blksz = (size_t)zfs_u16(dnp + 8U, le) * 512U;
+    if (blksz == 0) blksz = 512U;
+
+    size_t done = 0;
+    while (done < to_read) {
+        uint64_t cur = offset + done;
+        uint64_t blkid = cur / blksz;
+        size_t boff = (size_t)(cur % blksz);
+        size_t step = blksz - boff;
+        if (step > to_read - done) step = to_read - done;
+
+        uint8_t *blk = NULL;
+        size_t blk_len = 0;
+        int rc = zfs_read_dnode_blk(fs, dnp, le, blkid, &blk, &blk_len);
+        if (rc != 0) return rc;
+
+        if (boff >= blk_len) {
+            memset(dst + done, 0, step);
+        } else {
+            size_t avail = blk_len - boff;
+            size_t cpy = step < avail ? step : avail;
+            memcpy(dst + done, blk + boff, cpy);
+            if (cpy < step) memset(dst + done + cpy, 0, step - cpy);
+        }
+        free(blk);
+        done += step;
+    }
+
+    if (out_read) *out_read = done;
+    return 0;
+}
+
+static int zfs_read(legacyfs_t *fs, uint64_t ino, uint64_t offset, size_t length, void *buffer, size_t *out_read) {
+    zfs_priv_t *p = (zfs_priv_t *)fs->priv;
+    uint8_t dnp[ZFS_DNODE_SIZE];
+    zfs_znode_info_t zi;
+    int rc = zfs_load_znode(fs, ino, dnp, &zi);
+    if (rc != 0) return rc;
+    if (zi.attr.ftype == LEGACYFS_FT_DIR) return -EISDIR;
+    if (zi.attr.ftype != LEGACYFS_FT_REG) return -EINVAL;
+    return zfs_read_dnode_bytes(fs, dnp, p->pool_is_le, zi.attr.size, offset, length, buffer, out_read);
+}
+
+static int zfs_readlink(legacyfs_t *fs, uint64_t ino, char *buffer, size_t buffer_size, size_t *out_len) {
+    if (buffer_size == 0) return -EINVAL;
+    zfs_priv_t *p = (zfs_priv_t *)fs->priv;
+    uint8_t dnp[ZFS_DNODE_SIZE];
+    zfs_znode_info_t zi;
+    int rc = zfs_load_znode(fs, ino, dnp, &zi);
+    if (rc != 0) return rc;
+    if (zi.attr.ftype != LEGACYFS_FT_SYMLINK) return -EINVAL;
+
+    if (zi.has_inline_symlink) {
+        size_t cpy = zi.inline_symlink_len < buffer_size - 1U ? zi.inline_symlink_len : buffer_size - 1U;
+        memcpy(buffer, zi.inline_symlink, cpy);
+        buffer[cpy] = '\0';
+        if (out_len) *out_len = cpy;
+        return 0;
+    }
+
+    size_t got = 0;
+    rc = zfs_read_dnode_bytes(fs, dnp, p->pool_is_le, zi.attr.size, 0, buffer_size - 1U, buffer, &got);
+    if (rc != 0) return rc;
+    buffer[got] = '\0';
+    if (out_len) *out_len = got;
+    return 0;
+}
+
+const legacyfs_ops_t lfs_zfs_ops = {
+    .mount = zfs_mount,
+    .unmount = zfs_unmount,
+    .root_ino = zfs_root_ino,
+    .statfs = zfs_statfs,
+    .getattr = zfs_getattr,
+    .readdir = zfs_readdir,
+    .lookup = NULL,
+    .read = zfs_read,
+    .readlink = zfs_readlink,
+};
