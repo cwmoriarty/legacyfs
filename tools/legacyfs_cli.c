@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "legacyfs.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -191,8 +192,46 @@ static int cmd_cat(const char *target, const char *path) {
 static int is_safe_component(const char *name) {
     if (!name || !name[0]) return 0;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
-    if (strchr(name, '/') != NULL) return 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p < 0x20U) return 0;
+    }
     return 1;
+}
+
+/* Reject absolute symlinks, backslashes, control chars, or '..' paths escaping the extraction root. */
+static int is_safe_symlink_target(const char *target, int cur_depth) {
+    if (!target || !target[0] || target[0] == '/') return 0;
+    for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
+        if (*p == '\\' || *p < 0x20U) return 0;
+    }
+    int rel_depth = cur_depth;
+    const char *p = target;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 1 && p[0] == '.') {
+            /* current dir */
+        } else if (len == 2 && p[0] == '.' && p[1] == '.') {
+            rel_depth--;
+            if (rel_depth < 0) return 0;
+        } else {
+            rel_depth++;
+        }
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 1;
+}
+
+static int ensure_real_dir(const char *path) {
+    if (mkdir(path, 0755) == 0) return 0;
+    if (errno != EEXIST) return -errno;
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    if (!S_ISDIR(st.st_mode)) return -ELOOP;
+    return 0;
 }
 
 typedef struct {
@@ -216,8 +255,11 @@ static int extract_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_f
     }
 
     if (ftype == LEGACYFS_FT_DIR) {
-        if (mkdir(child_path, 0755) != 0 && errno != EEXIST) {
-            ectx->err = -errno;
+        int drc = ensure_real_dir(child_path);
+        if (drc != 0) {
+            /* If a non-directory or symlink already occupies child_path, skip without traversing it */
+            if (drc == -ELOOP) return 0;
+            ectx->err = drc;
             return 1;
         }
         int rc = extract_dir(ectx->fs, ino, child_path, ectx->depth + 1);
@@ -228,8 +270,13 @@ static int extract_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_f
     } else if (ftype == LEGACYFS_FT_REG) {
         legacyfs_attr_t attr;
         if (legacyfs_getattr(ectx->fs, ino, &attr) != 0) return 0;
-        FILE *fp = fopen(child_path, "wb");
-        if (!fp) {
+        int open_flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+        open_flags |= O_NOFOLLOW;
+#endif
+        int fd = open(child_path, open_flags, 0600);
+        if (fd < 0) {
+            if (errno == ELOOP || errno == EISDIR) return 0;
             ectx->err = -errno;
             return 1;
         }
@@ -242,18 +289,30 @@ static int extract_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_f
                 ectx->err = rc ? rc : -EIO;
                 break;
             }
-            if (fwrite(buf, 1, got, fp) != got) {
-                ectx->err = -EIO;
-                break;
+            size_t written = 0;
+            while (written < got) {
+                ssize_t wn = write(fd, buf + written, got - written);
+                if (wn < 0) {
+                    if (errno == EINTR) continue;
+                    ectx->err = -errno;
+                    break;
+                }
+                written += (size_t)wn;
             }
+            if (ectx->err != 0) break;
             off += got;
         }
-        fclose(fp);
-        chmod(child_path, (attr.mode & 0777U) | 0400U);
+        (void)fchmod(fd, (mode_t)((attr.mode & 0777U) | 0400U));
+        close(fd);
     } else if (ftype == LEGACYFS_FT_SYMLINK) {
         char link_target[PATH_MAX];
         size_t llen = 0;
-        if (legacyfs_readlink(ectx->fs, ino, link_target, sizeof(link_target), &llen) == 0) {
+        if (legacyfs_readlink(ectx->fs, ino, link_target, sizeof(link_target), &llen) == 0 &&
+            is_safe_symlink_target(link_target, ectx->depth)) {
+            struct stat st;
+            if (lstat(child_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                return 0;
+            }
             unlink(child_path);
             if (symlink(link_target, child_path) != 0) {
                 /* Ignore symlink permission errors on restricted destinations */
@@ -265,9 +324,8 @@ static int extract_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_f
 
 static int extract_dir(legacyfs_t *fs, uint64_t dir_ino, const char *dest_dir, int depth) {
     if (depth > 32) return -ELOOP;
-    if (mkdir(dest_dir, 0755) != 0 && errno != EEXIST) {
-        return -errno;
-    }
+    int drc = ensure_real_dir(dest_dir);
+    if (drc != 0) return drc;
     extract_ctx_t ectx = { fs, dest_dir, depth, 0 };
     int rc = legacyfs_readdir(fs, dir_ino, extract_cb, &ectx);
     return ectx.err != 0 ? ectx.err : rc;

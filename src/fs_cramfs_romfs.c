@@ -176,9 +176,16 @@ static int cramfs_read_compressed(legacyfs_t *fs, const cramfs_inode_t *ci, uint
         size_t chunk = CRAMFS_BLK_SIZE - boff;
         if (chunk > to_read - done) chunk = to_read - done;
 
-        uint32_t start_off = (blk_idx == 0)
-            ? (ci->data_offset_bytes + nblocks * 4U)
-            : (lfs_le32(ptrs + (size_t)(blk_idx - 1) * 4U) & 0x3FFFFFFFU);
+        uint64_t start_off64 = (blk_idx == 0)
+            ? ((uint64_t)ci->data_offset_bytes + (uint64_t)nblocks * 4ULL)
+            : (uint64_t)(lfs_le32(ptrs + (size_t)(blk_idx - 1) * 4U) & 0x3FFFFFFFU);
+        if (start_off64 > UINT32_MAX) {
+            free(ptrs);
+            free(comp);
+            free(decomp);
+            return -EIO;
+        }
+        uint32_t start_off = (uint32_t)start_off64;
         uint32_t raw_end = lfs_le32(ptrs + (size_t)blk_idx * 4U);
         uint32_t end_off = raw_end & 0x3FFFFFFFU;
         int is_uncompressed = (raw_end & 0x80000000U) != 0;
@@ -281,7 +288,7 @@ typedef struct {
 
 static int romfs_read_hdr(legacyfs_t *fs, uint32_t off, romfs_hdr_t *out) {
     const romfs_priv_t *p = (const romfs_priv_t *)fs->priv;
-    if (off + 16U > p->image_size || (off & 15U) != 0) return -ENOENT;
+    if ((uint64_t)off + 16ULL > (uint64_t)p->image_size || (off & 15U) != 0) return -ENOENT;
 
     uint8_t raw[288];
     size_t can_read = p->image_size - off;
@@ -305,7 +312,9 @@ static int romfs_read_hdr(legacyfs_t *fs, uint32_t off, romfs_hdr_t *out) {
     }
     out->name[nlen] = '\0';
     size_t padded_name = ((nlen + 16U) & ~15U);
-    out->data_off = off + 16U + (uint32_t)padded_name;
+    uint64_t data_off64 = (uint64_t)off + 16ULL + (uint64_t)padded_name;
+    if (data_off64 > (uint64_t)p->image_size) return -EIO;
+    out->data_off = (uint32_t)data_off64;
     return 0;
 }
 

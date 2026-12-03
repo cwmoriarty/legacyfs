@@ -110,6 +110,14 @@ struct legacyfs_handle {
 int lfs_read_bytes(const legacyfs_t *fs, uint64_t offset, size_t length, void *buffer);
 void lfs_format_uuid(const uint8_t uuid[16], char out[64]);
 void lfs_copy_trimmed_label(const uint8_t *raw, size_t max_len, char *out, size_t out_size);
+void lfs_zfs_parse_vdev_nvlist(
+    const uint8_t *nvl,
+    size_t cap,
+    char *out_name,
+    size_t name_sz,
+    char *out_uuid,
+    size_t uuid_sz
+);
 
 /* Driver vtables */
 extern const legacyfs_ops_t lfs_reiserfs_ops;
@@ -125,5 +133,7 @@ extern const legacyfs_ops_t lfs_jfs_ops;
 extern const legacyfs_ops_t lfs_xfs_ops;
 extern const legacyfs_ops_t lfs_btrfs_ops;
 extern const legacyfs_ops_t lfs_udf_ops;
+extern const legacyfs_ops_t lfs_f2fs_ops;
+extern const legacyfs_ops_t lfs_zfs_ops;
 
 #endif /* LEGACYFS_INTERNAL_H */
