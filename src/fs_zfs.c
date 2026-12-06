@@ -6,8 +6,11 @@
  * OpenZFS Pool & ZPL Dataset Read-Only Driver
  *
  * Supports:
- * - Vdev label (L0..L3) XDR nvlist metadata ("name", "pool_guid", "ashift")
- * - Uberblock ring scanning (selects highest valid ub_txg whose MOS rootbp decodes)
+ * - Multi-vdev pools: striped top-level vdevs, mirrored vdevs with failover,
+ *   and RAID-Z1 (nparity=1) / RAID-Z2 (nparity=2) with XOR parity reconstruction
+ * - Vdev label (L0..L3) XDR nvlist metadata ("name", "pool_guid", "guid", "top_guid",
+ *   "vdev_tree" including "type", "id", "ashift", "nparity", and "children" nvlist arrays)
+ * - Uberblock ring scanning across all member devices (selects highest valid ub_txg)
  * - Block pointers: little- and big-endian, multi-DVA mirror fallback, embedded BPs,
  *   1-level gang blocks, Fletcher-2 / Fletcher-4 / SHA-256 verification
  * - Decompression: uncompressed, LZ4, LZJB, GZIP (zlib), and ZLE
@@ -44,6 +47,196 @@ static uint32_t zfs_u32(const void *p, int le) {
 }
 static uint64_t zfs_u64(const void *p, int le) {
     return le ? lfs_le64(p) : lfs_be64(p);
+}
+
+#define ZFS_MAX_TOP_VDEVS       32U
+#define ZFS_MAX_CHILDREN        32U
+
+typedef enum {
+    ZFS_VDEV_DISK = 0,
+    ZFS_VDEV_MIRROR = 1,
+    ZFS_VDEV_RAIDZ = 2
+} zfs_vdev_type_t;
+
+typedef struct {
+    int present;
+    uint32_t id;
+    uint64_t guid;
+    zfs_vdev_type_t type;
+    uint8_t ashift;
+    uint8_t nparity;
+    size_t child_count;
+    int child_dev[ZFS_MAX_CHILDREN];
+    uint64_t child_guid[ZFS_MAX_CHILDREN];
+} zfs_top_vdev_t;
+
+typedef struct {
+    int valid;
+    uint64_t pool_guid;
+    uint64_t dev_guid;
+    uint64_t top_guid;
+    int has_vdev_tree;
+    zfs_top_vdev_t vdev_tree;
+} zfs_label_info_t;
+
+static zfs_vdev_type_t zfs_parse_vdev_type_str(const char *s, size_t len) {
+    if (len == 6U && memcmp(s, "mirror", 6) == 0) return ZFS_VDEV_MIRROR;
+    if (len == 5U && memcmp(s, "raidz", 5) == 0) return ZFS_VDEV_RAIDZ;
+    return ZFS_VDEV_DISK;
+}
+
+/* Parse an XDR nvlist body (starting at nvl_version(4) + nvl_nvflag(4)) for child vdev metadata.
+ * Returns total bytes consumed including the 8-byte (0, 0) terminator, or 0 on parse error. */
+static size_t zfs_parse_child_nvlist(const uint8_t *buf, size_t len, uint64_t *out_id, uint64_t *out_guid) {
+    if (len < 16U) return 0;
+    size_t pos = 8U;
+    while (pos + 8U <= len) {
+        uint32_t enc_sz = lfs_be32(buf + pos);
+        uint32_t dec_sz = lfs_be32(buf + pos + 4U);
+        if (enc_sz == 0 && dec_sz == 0) return pos + 8U;
+        if (enc_sz < 20U || enc_sz > len - pos) return 0;
+
+        size_t p = pos + 8U;
+        uint32_t nlen = lfs_be32(buf + p);
+        p += 4U;
+        size_t nlen_pad = ((size_t)nlen + 3U) & ~3U;
+        if (nlen > 256U || p + nlen_pad + 8U > pos + enc_sz) {
+            pos += enc_sz;
+            continue;
+        }
+        const char *kname = (const char *)(buf + p);
+        p += nlen_pad;
+        uint32_t dtype = lfs_be32(buf + p);
+        uint32_t nelem = lfs_be32(buf + p + 4U);
+        p += 8U;
+
+        if (dtype == 8U && nelem >= 1U && p + 8U <= pos + enc_sz) {
+            if (nlen == 2U && memcmp(kname, "id", 2) == 0 && out_id) {
+                *out_id = lfs_be64(buf + p);
+            } else if (nlen == 4U && memcmp(kname, "guid", 4) == 0 && out_guid) {
+                *out_guid = lfs_be64(buf + p);
+            }
+        }
+        pos += enc_sz;
+    }
+    return pos;
+}
+
+/* Parse a "vdev_tree" XDR nvlist body (starting at nvl_version(4) + nvl_nvflag(4)). */
+static void zfs_parse_vdev_tree_nvlist(const uint8_t *buf, size_t len, zfs_top_vdev_t *tv) {
+    if (len < 16U) return;
+    tv->present = 1;
+    tv->ashift = 9U;
+    for (size_t i = 0; i < ZFS_MAX_CHILDREN; i++) tv->child_dev[i] = -1;
+
+    size_t pos = 8U;
+    while (pos + 8U <= len) {
+        uint32_t enc_sz = lfs_be32(buf + pos);
+        uint32_t dec_sz = lfs_be32(buf + pos + 4U);
+        if (enc_sz == 0 && dec_sz == 0) break;
+        if (enc_sz < 20U || enc_sz > len - pos) break;
+
+        size_t p = pos + 8U;
+        uint32_t nlen = lfs_be32(buf + p);
+        p += 4U;
+        size_t nlen_pad = ((size_t)nlen + 3U) & ~3U;
+        if (nlen > 256U || p + nlen_pad + 8U > pos + enc_sz) {
+            pos += enc_sz;
+            continue;
+        }
+        const char *kname = (const char *)(buf + p);
+        p += nlen_pad;
+        uint32_t dtype = lfs_be32(buf + p);
+        uint32_t nelem = lfs_be32(buf + p + 4U);
+        p += 8U;
+
+        if (dtype == 9U && nelem >= 1U && nlen == 4U && memcmp(kname, "type", 4) == 0) {
+            if (p + 4U <= pos + enc_sz) {
+                uint32_t slen = lfs_be32(buf + p);
+                p += 4U;
+                if (slen <= pos + enc_sz - p) {
+                    tv->type = zfs_parse_vdev_type_str((const char *)(buf + p), slen);
+                }
+            }
+        } else if (dtype == 8U && nelem >= 1U && p + 8U <= pos + enc_sz) {
+            uint64_t val = lfs_be64(buf + p);
+            if (nlen == 2U && memcmp(kname, "id", 2) == 0) {
+                tv->id = (uint32_t)val;
+            } else if (nlen == 4U && memcmp(kname, "guid", 4) == 0) {
+                tv->guid = val;
+            } else if (nlen == 6U && memcmp(kname, "ashift", 6) == 0) {
+                if (val >= 9ULL && val <= 16ULL) tv->ashift = (uint8_t)val;
+            } else if (nlen == 7U && memcmp(kname, "nparity", 7) == 0) {
+                if (val <= 3ULL) tv->nparity = (uint8_t)val;
+            }
+        } else if (dtype == 20U && nlen == 8U && memcmp(kname, "children", 8) == 0) {
+            /* DATA_TYPE_NVLIST_ARRAY: nelem consecutive embedded nvlists */
+            size_t end_p = pos + enc_sz;
+            size_t cur_p = p;
+            uint32_t count = nelem;
+            if (count > ZFS_MAX_CHILDREN) count = ZFS_MAX_CHILDREN;
+            for (uint32_t ci = 0; ci < count && cur_p < end_p; ci++) {
+                uint64_t cid = ci;
+                uint64_t cguid = 0;
+                size_t used = zfs_parse_child_nvlist(buf + cur_p, end_p - cur_p, &cid, &cguid);
+                if (used == 0) break;
+                size_t slot = (cid < ZFS_MAX_CHILDREN) ? (size_t)cid : (size_t)ci;
+                tv->child_guid[slot] = cguid;
+                if (slot + 1U > tv->child_count) tv->child_count = slot + 1U;
+                cur_p += used;
+            }
+        }
+        pos += enc_sz;
+    }
+}
+
+static void zfs_parse_label_nvlist(const uint8_t *nvl, size_t cap, zfs_label_info_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!nvl || cap < 24U || nvl[0] != 1U) return; /* 1 == NV_ENCODE_XDR */
+
+    const uint8_t *buf = nvl + 4U;
+    size_t len = cap - 4U;
+    if (len < 16U) return;
+
+    size_t pos = 8U;
+    while (pos + 8U <= len) {
+        uint32_t enc_sz = lfs_be32(buf + pos);
+        uint32_t dec_sz = lfs_be32(buf + pos + 4U);
+        if (enc_sz == 0 && dec_sz == 0) break;
+        if (enc_sz < 20U || enc_sz > len - pos) break;
+
+        size_t p = pos + 8U;
+        uint32_t nlen = lfs_be32(buf + p);
+        p += 4U;
+        size_t nlen_pad = ((size_t)nlen + 3U) & ~3U;
+        if (nlen > 256U || p + nlen_pad + 8U > pos + enc_sz) {
+            pos += enc_sz;
+            continue;
+        }
+        const char *kname = (const char *)(buf + p);
+        p += nlen_pad;
+        uint32_t dtype = lfs_be32(buf + p);
+        uint32_t nelem = lfs_be32(buf + p + 4U);
+        p += 8U;
+
+        if (dtype == 8U && nelem >= 1U && p + 8U <= pos + enc_sz) {
+            uint64_t val = lfs_be64(buf + p);
+            if (nlen == 9U && memcmp(kname, "pool_guid", 9) == 0) {
+                out->pool_guid = val;
+                out->valid = 1;
+            } else if (nlen == 4U && memcmp(kname, "guid", 4) == 0) {
+                out->dev_guid = val;
+                out->valid = 1;
+            } else if (nlen == 8U && memcmp(kname, "top_guid", 8) == 0) {
+                out->top_guid = val;
+            }
+        } else if (dtype == 19U && nlen == 9U && memcmp(kname, "vdev_tree", 9) == 0 && p < pos + enc_sz) {
+            zfs_parse_vdev_tree_nvlist(buf + p, (pos + enc_sz) - p, &out->vdev_tree);
+            out->has_vdev_tree = 1;
+            out->valid = 1;
+        }
+        pos += enc_sz;
+    }
 }
 
 /* Parse XDR nvlist in vdev label for pool "name" and "pool_guid" */
@@ -386,6 +579,9 @@ typedef struct {
     uint64_t total_bytes;
     uint64_t used_bytes;
 
+    /* Multi-vdev topology */
+    zfs_top_vdev_t top_vdevs[ZFS_MAX_TOP_VDEVS];
+
     /* SA metadata tables */
     zfs_sa_attr_def_t sa_defs[64];
     zfs_sa_layout_t sa_layouts[32];
@@ -408,6 +604,214 @@ static int zfs_bp_is_le(const uint8_t bp[128], int pool_is_le) {
     return pool_is_le;
 }
 
+typedef struct {
+    uint32_t devidx;
+    uint64_t offset;
+    size_t size;
+    uint8_t *buf;
+    int read_ok;
+} zfs_raidz_col_t;
+
+static void zfs_raidz_assemble(
+    const zfs_raidz_col_t *cols,
+    size_t acols,
+    size_t nparity,
+    uint8_t *dst,
+    size_t psize
+) {
+    size_t pos = 0;
+    for (size_t c = nparity; c < acols && pos < psize; c++) {
+        size_t take = cols[c].size;
+        if (take > psize - pos) take = psize - pos;
+        memcpy(dst + pos, cols[c].buf, take);
+        pos += take;
+    }
+    if (pos < psize) {
+        memset(dst + pos, 0, psize - pos);
+    }
+}
+
+/* Reconstruct single data column `bad_c` using P (col 0) XOR all other data columns */
+static void zfs_raidz_reconstruct_col_p(
+    const zfs_raidz_col_t *cols,
+    size_t acols,
+    size_t nparity,
+    size_t bad_c,
+    uint8_t *out_col
+) {
+    size_t blen = cols[bad_c].size;
+    size_t plen = cols[0].size < blen ? cols[0].size : blen;
+    memcpy(out_col, cols[0].buf, plen);
+    if (plen < blen) memset(out_col + plen, 0, blen - plen);
+
+    for (size_t c = nparity; c < acols; c++) {
+        if (c == bad_c) continue;
+        size_t xlen = cols[c].size < blen ? cols[c].size : blen;
+        for (size_t i = 0; i < xlen; i++) {
+            out_col[i] ^= cols[c].buf[i];
+        }
+    }
+}
+
+/* Read `psize` raw physical bytes from a top-level vdev (disk, mirror, or RAID-Z1/Z2)
+ * and verify checksum when `check_cksum` is non-zero. */
+static int zfs_read_vdev_raw(
+    const legacyfs_t *fs,
+    const zfs_top_vdev_t *tv,
+    uint64_t dva_off,
+    size_t psize,
+    int check_cksum,
+    uint8_t cksum_alg,
+    int bp_is_le,
+    const uint64_t expected_ck[4],
+    uint8_t *out_pbuf
+) {
+    if (!tv || !tv->present) return -EIO;
+
+    if (tv->type == ZFS_VDEV_DISK) {
+        int dev = tv->child_dev[0];
+        if (dev < 0 || dva_off > UINT64_MAX - ZFS_VDEV_HEADER_SIZE) return -EIO;
+        int rc = lfs_read_dev_bytes(fs, (size_t)dev, ZFS_VDEV_HEADER_SIZE + dva_off, psize, out_pbuf);
+        if (rc != 0) return rc;
+        if (check_cksum) {
+            rc = zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck);
+        }
+        return rc;
+    }
+
+    if (tv->type == ZFS_VDEV_MIRROR) {
+        if (dva_off > UINT64_MAX - ZFS_VDEV_HEADER_SIZE) return -EIO;
+        int last_err = -EIO;
+        for (size_t c = 0; c < tv->child_count && c < ZFS_MAX_CHILDREN; c++) {
+            int dev = tv->child_dev[c];
+            if (dev < 0) continue;
+            int rc = lfs_read_dev_bytes(fs, (size_t)dev, ZFS_VDEV_HEADER_SIZE + dva_off, psize, out_pbuf);
+            if (rc != 0) {
+                last_err = rc;
+                continue;
+            }
+            if (check_cksum) {
+                rc = zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck);
+                if (rc != 0) {
+                    last_err = rc;
+                    continue;
+                }
+            }
+            return 0;
+        }
+        return last_err;
+    }
+
+    if (tv->type == ZFS_VDEV_RAIDZ) {
+        size_t dcols = tv->child_count;
+        size_t nparity = tv->nparity;
+        if (nparity < 1U || nparity > 3U || dcols <= nparity || dcols > ZFS_MAX_CHILDREN) {
+            return -EIO;
+        }
+        uint8_t ashift = (tv->ashift >= 9U && tv->ashift <= 16U) ? tv->ashift : 9U;
+        uint64_t sector = 1ULL << ashift;
+        uint64_t b = dva_off >> ashift;
+        uint64_t s = ((uint64_t)psize + sector - 1ULL) >> ashift;
+        if (s == 0) return -EIO;
+
+        uint64_t f = b % dcols;
+        uint64_t o = (b / dcols) << ashift;
+        uint64_t q = s / (dcols - nparity);
+        uint64_t r = s - q * (dcols - nparity);
+        uint64_t bc = (r == 0) ? 0ULL : (r + nparity);
+        size_t acols = (size_t)((q == 0) ? bc : dcols);
+        if (acols <= nparity || acols > dcols || acols > ZFS_MAX_CHILDREN) {
+            return -EIO;
+        }
+
+        zfs_raidz_col_t cols[ZFS_MAX_CHILDREN];
+        memset(cols, 0, sizeof(cols));
+
+        int alloc_err = 0;
+        for (size_t c = 0; c < acols; c++) {
+            uint64_t col_idx = f + c;
+            cols[c].devidx = (uint32_t)(col_idx % dcols);
+            cols[c].offset = o + ((col_idx >= dcols) ? sector : 0ULL);
+            uint64_t cbytes = (q + (c < bc ? 1ULL : 0ULL)) << ashift;
+            if (cbytes == 0 || cbytes > ZFS_MAX_BLOCK_SIZE) {
+                alloc_err = -EIO;
+                break;
+            }
+            cols[c].size = (size_t)cbytes;
+            cols[c].buf = (uint8_t *)malloc(cols[c].size);
+            if (!cols[c].buf) {
+                alloc_err = -ENOMEM;
+                break;
+            }
+        }
+        if (alloc_err != 0) {
+            for (size_t c = 0; c < acols; c++) free(cols[c].buf);
+            return alloc_err;
+        }
+
+        /* OpenZFS RAID-Z1 1 MiB parity rotation */
+        if (nparity == 1U && (dva_off & (1ULL << 20)) != 0ULL && acols >= 2U) {
+            uint32_t tmp_dev = cols[0].devidx;
+            uint64_t tmp_off = cols[0].offset;
+            cols[0].devidx = cols[1].devidx;
+            cols[0].offset = cols[1].offset;
+            cols[1].devidx = tmp_dev;
+            cols[1].offset = tmp_off;
+        }
+
+        size_t missing_data = 0;
+        size_t missing_col = 0;
+        for (size_t c = 0; c < acols; c++) {
+            int dev = (cols[c].devidx < ZFS_MAX_CHILDREN) ? tv->child_dev[cols[c].devidx] : -1;
+            if (dev >= 0 && cols[c].offset <= UINT64_MAX - ZFS_VDEV_HEADER_SIZE) {
+                if (lfs_read_dev_bytes(fs, (size_t)dev, ZFS_VDEV_HEADER_SIZE + cols[c].offset,
+                                       cols[c].size, cols[c].buf) == 0) {
+                    cols[c].read_ok = 1;
+                }
+            }
+            if (!cols[c].read_ok && c >= nparity) {
+                missing_data++;
+                missing_col = c;
+            }
+        }
+
+        int rc = -EIO;
+        if (missing_data == 0U) {
+            zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
+            rc = check_cksum ? zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) : 0;
+
+            /* If direct read failed checksum, try single-column P-parity reconstruction for each data col */
+            if (rc != 0 && check_cksum && cols[0].read_ok) {
+                for (size_t bad_c = nparity; bad_c < acols; bad_c++) {
+                    uint8_t *orig = cols[bad_c].buf;
+                    uint8_t *rec = (uint8_t *)malloc(cols[bad_c].size);
+                    if (!rec) { rc = -ENOMEM; break; }
+                    zfs_raidz_reconstruct_col_p(cols, acols, nparity, bad_c, rec);
+                    cols[bad_c].buf = rec;
+                    zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
+                    cols[bad_c].buf = orig;
+                    free(rec);
+                    if (zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) == 0) {
+                        rc = 0;
+                        break;
+                    }
+                }
+            }
+        } else if (missing_data == 1U && cols[0].read_ok) {
+            /* Single missing data column: reconstruct via P XOR parity */
+            zfs_raidz_reconstruct_col_p(cols, acols, nparity, missing_col, cols[missing_col].buf);
+            cols[missing_col].read_ok = 1;
+            zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
+            rc = check_cksum ? zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) : 0;
+        }
+
+        for (size_t c = 0; c < acols; c++) free(cols[c].buf);
+        return rc;
+    }
+
+    return -EIO;
+}
+
 static int zfs_read_bp_depth(
     const legacyfs_t *fs,
     const uint8_t bp[128],
@@ -417,6 +821,7 @@ static int zfs_read_bp_depth(
     size_t *out_lsize
 ) {
     if (gang_depth > 3) return -ELOOP;
+    const zfs_priv_t *priv = (const zfs_priv_t *)fs->priv;
     int le = zfs_bp_is_le(bp, pool_is_le);
     uint64_t prop = zfs_u64(bp + 48U, le);
     int embed = (int)((prop >> 39) & 1ULL);
@@ -485,17 +890,18 @@ static int zfs_read_bp_depth(
         uint64_t w0 = zfs_u64(bp + (size_t)d * 16U, le);
         uint64_t w1 = zfs_u64(bp + (size_t)d * 16U + 8U, le);
         if ((w0 & 0xFFFFFFULL) == 0) continue;
-        uint32_t vdev = (uint32_t)(w0 >> 32);
-        if (vdev != 0) continue; /* single-vdev image */
+        uint32_t vdev_id = (uint32_t)(w0 >> 32);
+        if (vdev_id >= ZFS_MAX_TOP_VDEVS || !priv || !priv->top_vdevs[vdev_id].present) continue;
+        const zfs_top_vdev_t *tv = &priv->top_vdevs[vdev_id];
 
         int is_gang = (int)((w1 >> 63) & 1ULL);
         uint64_t dva_off = (w1 & ~(1ULL << 63)) << 9;
         if (dva_off > UINT64_MAX - ZFS_VDEV_HEADER_SIZE) continue;
-        uint64_t phys = ZFS_VDEV_HEADER_SIZE + dva_off;
 
         if (is_gang) {
             uint8_t gbh[512];
-            if (lfs_read_bytes(fs, phys, sizeof(gbh), gbh) != 0) continue;
+            uint64_t dummy_ck[4] = { 0, 0, 0, 0 };
+            if (zfs_read_vdev_raw(fs, tv, dva_off, sizeof(gbh), 0, 2U, le, dummy_ck, gbh) != 0) continue;
             uint8_t *gcomp = (uint8_t *)calloc(1, psize);
             if (!gcomp) return -ENOMEM;
             size_t gpos = 0;
@@ -533,12 +939,7 @@ static int zfs_read_bp_depth(
 
         uint8_t *pbuf = (uint8_t *)malloc(psize);
         if (!pbuf) return -ENOMEM;
-        last_err = lfs_read_bytes(fs, phys, psize, pbuf);
-        if (last_err != 0) {
-            free(pbuf);
-            continue;
-        }
-        last_err = zfs_verify_cksum(pbuf, psize, cksum_alg, le, expected_ck);
+        last_err = zfs_read_vdev_raw(fs, tv, dva_off, psize, 1, cksum_alg, le, expected_ck, pbuf);
         if (last_err != 0) {
             free(pbuf);
             continue;
@@ -935,18 +1336,92 @@ static const uint8_t *zfs_dnode_bonus(const uint8_t dnp[ZFS_DNODE_SIZE], int le,
     return dnp + off;
 }
 
+static void zfs_discover_vdevs(const legacyfs_t *fs, zfs_priv_t *p) {
+    size_t ndevs = lfs_device_count(fs);
+    if (ndevs == 0) return;
+
+    uint64_t *dev_guids = (uint64_t *)calloc(ndevs, sizeof(uint64_t));
+    uint8_t *nvl_buf = (uint8_t *)malloc(ZFS_NVLIST_SIZE);
+    int any_vdev = 0;
+
+    if (dev_guids && nvl_buf) {
+        for (size_t di = 0; di < ndevs; di++) {
+            uint64_t dsize = lfs_device_size(fs, di);
+            uint64_t label_offs[4] = { 0ULL, ZFS_LABEL_SIZE, 0ULL, 0ULL };
+            int num_labels = 2;
+            if (dsize >= 2ULL * ZFS_LABEL_SIZE + ZFS_VDEV_HEADER_SIZE) {
+                label_offs[2] = (dsize & ~(ZFS_LABEL_SIZE - 1ULL)) - 2ULL * ZFS_LABEL_SIZE;
+                label_offs[3] = (dsize & ~(ZFS_LABEL_SIZE - 1ULL)) - ZFS_LABEL_SIZE;
+                num_labels = 4;
+            }
+
+            zfs_label_info_t linfo;
+            memset(&linfo, 0, sizeof(linfo));
+            for (int li = 0; li < num_labels; li++) {
+                if (lfs_read_dev_bytes(fs, di, label_offs[li] + ZFS_NVLIST_OFF, ZFS_NVLIST_SIZE, nvl_buf) != 0) {
+                    continue;
+                }
+                zfs_parse_label_nvlist(nvl_buf, ZFS_NVLIST_SIZE, &linfo);
+                if (linfo.valid) break;
+            }
+
+            if (!linfo.valid) continue;
+            dev_guids[di] = linfo.dev_guid;
+
+            if (linfo.has_vdev_tree && linfo.vdev_tree.id < ZFS_MAX_TOP_VDEVS) {
+                uint32_t tid = linfo.vdev_tree.id;
+                if (!p->top_vdevs[tid].present) {
+                    p->top_vdevs[tid] = linfo.vdev_tree;
+                    if (p->top_vdevs[tid].type == ZFS_VDEV_DISK) {
+                        p->top_vdevs[tid].child_count = 1U;
+                        p->top_vdevs[tid].child_guid[0] = linfo.vdev_tree.guid ? linfo.vdev_tree.guid : linfo.dev_guid;
+                        p->top_vdevs[tid].child_dev[0] = (int)di;
+                    }
+                    any_vdev = 1;
+                } else if (p->top_vdevs[tid].type == ZFS_VDEV_DISK && p->top_vdevs[tid].child_dev[0] < 0) {
+                    p->top_vdevs[tid].child_dev[0] = (int)di;
+                }
+            }
+        }
+
+        /* Map member device indices onto mirror / RAID-Z children by GUID */
+        for (size_t t = 0; t < ZFS_MAX_TOP_VDEVS; t++) {
+            zfs_top_vdev_t *tv = &p->top_vdevs[t];
+            if (!tv->present || tv->type == ZFS_VDEV_DISK) continue;
+            for (size_t c = 0; c < tv->child_count && c < ZFS_MAX_CHILDREN; c++) {
+                uint64_t cg = tv->child_guid[c];
+                if (cg == 0) continue;
+                for (size_t di = 0; di < ndevs; di++) {
+                    if (dev_guids[di] == cg) {
+                        tv->child_dev[c] = (int)di;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    free(nvl_buf);
+    free(dev_guids);
+
+    /* Fallback for single-vdev images without a vdev_tree nvlist */
+    if (!any_vdev) {
+        p->top_vdevs[0].present = 1;
+        p->top_vdevs[0].id = 0;
+        p->top_vdevs[0].type = ZFS_VDEV_DISK;
+        p->top_vdevs[0].ashift = 9U;
+        p->top_vdevs[0].child_count = 1U;
+        for (size_t c = 0; c < ZFS_MAX_CHILDREN; c++) p->top_vdevs[0].child_dev[c] = -1;
+        p->top_vdevs[0].child_dev[0] = 0;
+    }
+}
+
 static int zfs_mount(legacyfs_t *fs) {
     zfs_priv_t *p = (zfs_priv_t *)calloc(1, sizeof(zfs_priv_t));
     if (!p) return -ENOMEM;
     fs->priv = p;
 
-    uint64_t label_offs[4] = { 0ULL, ZFS_LABEL_SIZE, 0ULL, 0ULL };
-    int num_labels = 2;
-    if (fs->part_size >= 2ULL * ZFS_LABEL_SIZE + ZFS_VDEV_HEADER_SIZE) {
-        label_offs[2] = (fs->part_size & ~(ZFS_LABEL_SIZE - 1ULL)) - 2ULL * ZFS_LABEL_SIZE;
-        label_offs[3] = (fs->part_size & ~(ZFS_LABEL_SIZE - 1ULL)) - ZFS_LABEL_SIZE;
-        num_labels = 4;
-    }
+    zfs_discover_vdevs(fs, p);
 
     uint8_t *ub_ring = (uint8_t *)malloc(ZFS_UB_RING_SIZE);
     if (!ub_ring) {
@@ -955,36 +1430,48 @@ static int zfs_mount(legacyfs_t *fs) {
         return -ENOMEM;
     }
 
-    /* Scan uberblock rings across vdev labels and pick the highest ub_txg whose MOS rootbp decodes */
+    /* Scan uberblock rings across all member devices and vdev labels; pick highest ub_txg whose MOS decodes */
     uint64_t best_txg = 0;
     int found_mos = 0;
+    size_t ndevs = lfs_device_count(fs);
 
-    for (int li = 0; li < num_labels; li++) {
-        if (lfs_read_bytes(fs, label_offs[li] + ZFS_UB_RING_OFF, ZFS_UB_RING_SIZE, ub_ring) != 0) {
-            continue;
+    for (size_t di = 0; di < ndevs; di++) {
+        uint64_t dsize = lfs_device_size(fs, di);
+        uint64_t label_offs[4] = { 0ULL, ZFS_LABEL_SIZE, 0ULL, 0ULL };
+        int num_labels = 2;
+        if (dsize >= 2ULL * ZFS_LABEL_SIZE + ZFS_VDEV_HEADER_SIZE) {
+            label_offs[2] = (dsize & ~(ZFS_LABEL_SIZE - 1ULL)) - 2ULL * ZFS_LABEL_SIZE;
+            label_offs[3] = (dsize & ~(ZFS_LABEL_SIZE - 1ULL)) - ZFS_LABEL_SIZE;
+            num_labels = 4;
         }
-        for (size_t off = 0; off + 256U <= ZFS_UB_RING_SIZE; off += 1024U) {
-            const uint8_t *ub = ub_ring + off;
-            int le = -1;
-            if (lfs_le64(ub) == ZFS_UB_MAGIC) le = 1;
-            else if (lfs_be64(ub) == ZFS_UB_MAGIC) le = 0;
-            if (le < 0) continue;
 
-            uint64_t txg = zfs_u64(ub + 16U, le);
-            if (txg == 0 || (found_mos && txg <= best_txg)) continue;
+        for (int li = 0; li < num_labels; li++) {
+            if (lfs_read_dev_bytes(fs, di, label_offs[li] + ZFS_UB_RING_OFF, ZFS_UB_RING_SIZE, ub_ring) != 0) {
+                continue;
+            }
+            for (size_t off = 0; off + 256U <= ZFS_UB_RING_SIZE; off += 1024U) {
+                const uint8_t *ub = ub_ring + off;
+                int le = -1;
+                if (lfs_le64(ub) == ZFS_UB_MAGIC) le = 1;
+                else if (lfs_be64(ub) == ZFS_UB_MAGIC) le = 0;
+                if (le < 0) continue;
 
-            uint8_t *mos_buf = NULL;
-            size_t mos_len = 0;
-            if (zfs_read_bp(fs, ub + 40U, le, &mos_buf, &mos_len) == 0 && mos_len >= ZFS_DNODE_SIZE) {
-                memset(p->mos_os, 0, sizeof(p->mos_os));
-                memcpy(p->mos_os, mos_buf, mos_len < sizeof(p->mos_os) ? mos_len : sizeof(p->mos_os));
-                free(mos_buf);
-                best_txg = txg;
-                p->pool_is_le = le;
-                p->ub_txg = txg;
-                found_mos = 1;
-            } else {
-                free(mos_buf);
+                uint64_t txg = zfs_u64(ub + 16U, le);
+                if (txg == 0 || (found_mos && txg <= best_txg)) continue;
+
+                uint8_t *mos_buf = NULL;
+                size_t mos_len = 0;
+                if (zfs_read_bp(fs, ub + 40U, le, &mos_buf, &mos_len) == 0 && mos_len >= ZFS_DNODE_SIZE) {
+                    memset(p->mos_os, 0, sizeof(p->mos_os));
+                    memcpy(p->mos_os, mos_buf, mos_len < sizeof(p->mos_os) ? mos_len : sizeof(p->mos_os));
+                    free(mos_buf);
+                    best_txg = txg;
+                    p->pool_is_le = le;
+                    p->ub_txg = txg;
+                    found_mos = 1;
+                } else {
+                    free(mos_buf);
+                }
             }
         }
     }
@@ -1061,7 +1548,14 @@ static int zfs_mount(legacyfs_t *fs) {
         }
     }
 
-    p->total_bytes = fs->part_size > ZFS_VDEV_HEADER_SIZE ? (fs->part_size - ZFS_VDEV_HEADER_SIZE) : 0;
+    uint64_t sum_bytes = 0;
+    for (size_t di = 0; di < ndevs; di++) {
+        uint64_t dsize = lfs_device_size(fs, di);
+        if (dsize > ZFS_VDEV_HEADER_SIZE) {
+            sum_bytes += (dsize - ZFS_VDEV_HEADER_SIZE);
+        }
+    }
+    p->total_bytes = sum_bytes;
     return 0;
 
 fail:

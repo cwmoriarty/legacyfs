@@ -97,17 +97,29 @@ typedef struct legacyfs_ops {
     int (*readlink)(legacyfs_t *fs, uint64_t ino, char *buffer, size_t buffer_size, size_t *out_len);
 } legacyfs_ops_t;
 
+typedef struct {
+    legacyfs_read_fn read_fn;
+    void *io_ctx;
+    uint64_t size;
+    int owns_io_ctx;
+} lfs_dev_slot_t;
+
 struct legacyfs_handle {
     legacyfs_read_fn read_fn;
     void *io_ctx;
     int owns_io_ctx;
     uint64_t part_size;
+    lfs_dev_slot_t *devices;
+    size_t device_count;
     legacyfs_probe_info_t info;
     const legacyfs_ops_t *ops;
     void *priv;
 };
 
 int lfs_read_bytes(const legacyfs_t *fs, uint64_t offset, size_t length, void *buffer);
+int lfs_read_dev_bytes(const legacyfs_t *fs, size_t dev_idx, uint64_t offset, size_t length, void *buffer);
+size_t lfs_device_count(const legacyfs_t *fs);
+uint64_t lfs_device_size(const legacyfs_t *fs, size_t dev_idx);
 void lfs_format_uuid(const uint8_t uuid[16], char out[64]);
 void lfs_copy_trimmed_label(const uint8_t *raw, size_t max_len, char *out, size_t out_size);
 void lfs_zfs_parse_vdev_nvlist(
@@ -135,5 +147,6 @@ extern const legacyfs_ops_t lfs_btrfs_ops;
 extern const legacyfs_ops_t lfs_udf_ops;
 extern const legacyfs_ops_t lfs_f2fs_ops;
 extern const legacyfs_ops_t lfs_zfs_ops;
+extern const legacyfs_ops_t lfs_bcachefs_ops;
 
 #endif /* LEGACYFS_INTERNAL_H */

@@ -60,7 +60,8 @@ LIB_SRCS := \
 	src/fs_btrfs.c \
 	src/fs_udf.c \
 	src/fs_f2fs.c \
-	src/fs_zfs.c
+	src/fs_zfs.c \
+	src/fs_bcachefs.c
 
 LIB_OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(LIB_SRCS))
 STATIC_LIB := $(BUILD)/liblegacyfs.a
@@ -83,7 +84,8 @@ FUSE_ALIASES := \
 	fuse-xfs \
 	fuse-udf \
 	fuse-f2fs \
-	fuse-zfs
+	fuse-zfs \
+	fuse-bcachefs
 
 MOUNT_HELPERS := \
 	mount.legacyfs \
@@ -95,7 +97,8 @@ MOUNT_HELPERS := \
 	mount.romfs \
 	mount.cramfs \
 	mount.f2fs \
-	mount.zfs
+	mount.zfs \
+	mount.bcachefs
 
 TARGETS := $(STATIC_LIB) $(CLI_BIN)
 ifeq ($(ENABLE_FUSE),1)

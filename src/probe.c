@@ -380,8 +380,12 @@ static int probe_tier2(
     };
     if (head_len >= 4096 + 168 && memcmp(head + 4096 + 24, bcache_magic, 16) == 0) {
         fill_common(out, LEGACYFS_KIND_BCACHEFS, "BCacheFS");
+        uint16_t bsec = lfs_le16(head + 4096 + 120);
+        if (bsec >= 1U && bsec <= 128U) {
+            out->block_size = (uint32_t)bsec * 512U;
+        }
         lfs_format_uuid(head + 4096 + 40, out->uuid);
-        lfs_copy_trimmed_label(head + 4096 + 56, 32, out->label, sizeof(out->label));
+        lfs_copy_trimmed_label(head + 4096 + 72, 32, out->label, sizeof(out->label));
         return 1;
     }
 

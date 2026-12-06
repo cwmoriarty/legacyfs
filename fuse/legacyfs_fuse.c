@@ -227,6 +227,8 @@ int main(int argc, char **argv) {
 
     legacyfs_kind_t forced_kind = legacyfs_kind_from_name(argv[0]);
     const char *device_path = NULL;
+    const char *extra_devs[255];
+    size_t extra_count = 0;
     const char *mountpoint = NULL;
     int foreground = 0;
     int fake_mount = 0;
@@ -238,6 +240,9 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         if (strcmp(a, "--foreground") == 0) {
             foreground = 1;
+        } else if (strcmp(a, "--extra-dev") == 0 && i + 1 < argc) {
+            if (extra_count < 255U) extra_devs[extra_count++] = argv[++i];
+            else i++;
         } else if (strcmp(a, "-f") == 0) {
             if (is_mount_helper) fake_mount = 1; /* Linux mount(8) --fake */
             else foreground = 1;
@@ -260,7 +265,7 @@ int main(int argc, char **argv) {
             printf("legacyfs-mount %s\n", legacyfs_version());
             return 0;
         } else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
-            printf("Usage: %s [-f|--foreground] [-t <format>] [-o options] <device|image> <mountpoint>\n", argv[0]);
+            printf("Usage: %s [-f|--foreground] [-t <format>] [-o options] [--extra-dev <dev>] <device|dev1,dev2> <mountpoint>\n", argv[0]);
             return 0;
         } else if (a[0] != '-') {
             if (!device_path) device_path = a;
@@ -269,11 +274,31 @@ int main(int argc, char **argv) {
     }
 
     if (!device_path || !mountpoint) {
-        fprintf(stderr, "Usage: %s [-f|--foreground] [-t <format>] [-o options] <device|image> <mountpoint>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-f|--foreground] [-t <format>] [-o options] [--extra-dev <dev>] <device|dev1,dev2> <mountpoint>\n", argv[0]);
         return 1;
     }
 
-    int rc = legacyfs_open_path(device_path, forced_kind, &g_state.fs);
+    const char *paths[256];
+    size_t npaths = 0;
+    char *dev_copy = NULL;
+    if (strchr(device_path, ',') != NULL && access(device_path, F_OK) != 0) {
+        dev_copy = strdup(device_path);
+        if (!dev_copy) return 1;
+        char *saveptr = NULL;
+        for (char *tok = strtok_r(dev_copy, ",", &saveptr); tok != NULL; tok = strtok_r(NULL, ",", &saveptr)) {
+            if (tok[0] != '\0' && npaths < 256U) paths[npaths++] = tok;
+        }
+    } else {
+        paths[npaths++] = device_path;
+    }
+    for (size_t i = 0; i < extra_count && npaths < 256U; i++) {
+        paths[npaths++] = extra_devs[i];
+    }
+
+    int rc = (npaths == 1U)
+        ? legacyfs_open_path(paths[0], forced_kind, &g_state.fs)
+        : legacyfs_open_paths(paths, npaths, forced_kind, &g_state.fs);
+    free(dev_copy);
     if (rc != 0) {
         fprintf(stderr, "%s: failed to open %s: %s\n", argv[0], device_path, strerror(-rc));
         return 1;

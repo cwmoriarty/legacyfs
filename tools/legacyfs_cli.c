@@ -27,13 +27,51 @@ static void usage(void) {
     fprintf(stderr,
         "legacyfs %s - Read-only archival and legacy filesystem toolkit\n\n"
         "Usage:\n"
-        "  legacyfs probe [--json] <image|device>\n"
-        "  legacyfs ls <image|device> [path]\n"
-        "  legacyfs cat <image|device> <path>\n"
-        "  legacyfs extract <image|device> <dest_dir>\n"
+        "  legacyfs probe [--json] <image|device> [--extra-dev <dev> ...]\n"
+        "  legacyfs ls <image|dev1,dev2,...> [--extra-dev <dev> ...] [path]\n"
+        "  legacyfs cat <image|dev1,dev2,...> [--extra-dev <dev> ...] <path>\n"
+        "  legacyfs extract <image|dev1,dev2,...> [--extra-dev <dev> ...] <dest_dir>\n"
         "  legacyfs formats [--json]\n"
         "  legacyfs version\n",
         legacyfs_version());
+}
+
+/* Split comma-separated device list (only when literal path does not exist) and append extra devs */
+static int open_target_devices(
+    const char *primary,
+    const char *const *extra_devs,
+    size_t extra_count,
+    legacyfs_t **out_fs
+) {
+    if (!primary || !primary[0] || !out_fs) return -EINVAL;
+    const char *paths[256];
+    size_t npaths = 0;
+    char *copy = NULL;
+
+    if (strchr(primary, ',') != NULL && access(primary, F_OK) != 0) {
+        copy = strdup(primary);
+        if (!copy) return -ENOMEM;
+        char *saveptr = NULL;
+        for (char *tok = strtok_r(copy, ",", &saveptr); tok != NULL; tok = strtok_r(NULL, ",", &saveptr)) {
+            if (tok[0] != '\0' && npaths < 256U) {
+                paths[npaths++] = tok;
+            }
+        }
+    } else {
+        paths[npaths++] = primary;
+    }
+
+    for (size_t i = 0; i < extra_count && npaths < 256U; i++) {
+        if (extra_devs[i] && extra_devs[i][0]) {
+            paths[npaths++] = extra_devs[i];
+        }
+    }
+
+    int rc = (npaths == 1U)
+        ? legacyfs_open_path(paths[0], LEGACYFS_KIND_UNKNOWN, out_fs)
+        : legacyfs_open_paths(paths, npaths, LEGACYFS_KIND_UNKNOWN, out_fs);
+    free(copy);
+    return rc;
 }
 
 static int cmd_formats(int as_json) {
@@ -128,9 +166,9 @@ static int cli_ls_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_ft
     return 0;
 }
 
-static int cmd_ls(const char *target, const char *path) {
+static int cmd_ls(const char *target, const char *const *extra_devs, size_t extra_count, const char *path) {
     legacyfs_t *fs = NULL;
-    int rc = legacyfs_open_path(target, LEGACYFS_KIND_UNKNOWN, &fs);
+    int rc = open_target_devices(target, extra_devs, extra_count, &fs);
     if (rc != 0) {
         fprintf(stderr, "open failed: %s\n", strerror(-rc));
         return 1;
@@ -152,9 +190,9 @@ static int cmd_ls(const char *target, const char *path) {
     return 0;
 }
 
-static int cmd_cat(const char *target, const char *path) {
+static int cmd_cat(const char *target, const char *const *extra_devs, size_t extra_count, const char *path) {
     legacyfs_t *fs = NULL;
-    int rc = legacyfs_open_path(target, LEGACYFS_KIND_UNKNOWN, &fs);
+    int rc = open_target_devices(target, extra_devs, extra_count, &fs);
     if (rc != 0) {
         fprintf(stderr, "open failed: %s\n", strerror(-rc));
         return 1;
@@ -331,9 +369,9 @@ static int extract_dir(legacyfs_t *fs, uint64_t dir_ino, const char *dest_dir, i
     return ectx.err != 0 ? ectx.err : rc;
 }
 
-static int cmd_extract(const char *target, const char *dest_dir) {
+static int cmd_extract(const char *target, const char *const *extra_devs, size_t extra_count, const char *dest_dir) {
     legacyfs_t *fs = NULL;
-    int rc = legacyfs_open_path(target, LEGACYFS_KIND_UNKNOWN, &fs);
+    int rc = open_target_devices(target, extra_devs, extra_count, &fs);
     if (rc != 0) {
         fprintf(stderr, "open failed: %s\n", strerror(-rc));
         return 1;
@@ -366,30 +404,49 @@ int main(int argc, char **argv) {
         int as_json = (argc >= 3 && strcmp(argv[2], "--json") == 0);
         return cmd_formats(as_json);
     }
+
+    const char *extra_devs[255];
+    size_t extra_count = 0;
+    const char *pos_args[8];
+    size_t pos_count = 0;
+    int as_json = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            as_json = 1;
+        } else if (strcmp(argv[i], "--extra-dev") == 0 && i + 1 < argc) {
+            if (extra_count < 255U) extra_devs[extra_count++] = argv[++i];
+            else i++;
+        } else if (argv[i][0] != '-') {
+            if (pos_count < 8U) pos_args[pos_count++] = argv[i];
+        }
+    }
+
     if (strcmp(cmd, "probe") == 0) {
-        int as_json = 0;
-        const char *target = NULL;
-        for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--json") == 0) as_json = 1;
-            else if (argv[i][0] != '-') target = argv[i];
+        if (pos_count < 1U) { usage(); return 1; }
+        /* If comma-separated list is given to probe, probe the first device */
+        if (strchr(pos_args[0], ',') != NULL && access(pos_args[0], F_OK) != 0) {
+            char *copy = strdup(pos_args[0]);
+            if (!copy) return 1;
+            char *comma = strchr(copy, ',');
+            if (comma) *comma = '\0';
+            int rc = cmd_probe(copy, as_json);
+            free(copy);
+            return rc;
         }
-        if (!target) {
-            usage();
-            return 1;
-        }
-        return cmd_probe(target, as_json);
+        return cmd_probe(pos_args[0], as_json);
     }
     if (strcmp(cmd, "ls") == 0) {
-        if (argc < 3) { usage(); return 1; }
-        return cmd_ls(argv[2], argc >= 4 ? argv[3] : "/");
+        if (pos_count < 1U) { usage(); return 1; }
+        return cmd_ls(pos_args[0], extra_devs, extra_count, pos_count >= 2U ? pos_args[1] : "/");
     }
     if (strcmp(cmd, "cat") == 0) {
-        if (argc < 4) { usage(); return 1; }
-        return cmd_cat(argv[2], argv[3]);
+        if (pos_count < 2U) { usage(); return 1; }
+        return cmd_cat(pos_args[0], extra_devs, extra_count, pos_args[1]);
     }
     if (strcmp(cmd, "extract") == 0) {
-        if (argc < 4) { usage(); return 1; }
-        return cmd_extract(argv[2], argv[3]);
+        if (pos_count < 2U) { usage(); return 1; }
+        return cmd_extract(pos_args[0], extra_devs, extra_count, pos_args[1]);
     }
 
     usage();

@@ -36,7 +36,7 @@ static const legacyfs_format_desc_t k_formats[] = {
     { LEGACYFS_KIND_ZFS,        "zfs",        "ZFS",                 "fuse-zfs",      1, 0 },
     { LEGACYFS_KIND_GFS2,       "gfs2",       "GFS2",                NULL,            0, 0 },
     { LEGACYFS_KIND_OCFS2,      "ocfs2",      "OCFS2",               NULL,            0, 0 },
-    { LEGACYFS_KIND_BCACHEFS,   "bcachefs",   "BCacheFS",            NULL,            0, 0 },
+    { LEGACYFS_KIND_BCACHEFS,   "bcachefs",   "BCacheFS",            "fuse-bcachefs", 1, 0 },
     { LEGACYFS_KIND_BEFS,       "befs",       "BeFS",                NULL,            0, 0 },
     { LEGACYFS_KIND_HPFS,       "hpfs",       "HPFS",                NULL,            0, 0 },
     { LEGACYFS_KIND_AFFS,       "affs",       "Amiga FFS",           NULL,            0, 0 },
@@ -141,13 +141,42 @@ void lfs_copy_trimmed_label(const uint8_t *raw, size_t max_len, char *out, size_
     out[dst] = '\0';
 }
 
-int lfs_read_bytes(const legacyfs_t *fs, uint64_t offset, size_t length, void *buffer) {
-    if (!fs || !fs->read_fn || (!buffer && length > 0)) return -EINVAL;
+int lfs_read_dev_bytes(const legacyfs_t *fs, size_t dev_idx, uint64_t offset, size_t length, void *buffer) {
+    if (!fs || (!buffer && length > 0)) return -EINVAL;
     if (length == 0) return 0;
     if (offset > UINT64_MAX - (uint64_t)length) return -EOVERFLOW;
+
+    if (fs->devices && fs->device_count > 0) {
+        if (dev_idx >= fs->device_count) return -EIO;
+        const lfs_dev_slot_t *dev = &fs->devices[dev_idx];
+        if (!dev->read_fn) return -EIO;
+        if (dev->size > 0 && offset + (uint64_t)length > dev->size) return -EIO;
+        int rc = dev->read_fn(dev->io_ctx, offset, length, buffer);
+        return rc == 0 ? 0 : (rc > 0 ? -rc : rc);
+    }
+
+    if (dev_idx != 0 || !fs->read_fn) return -EIO;
     if (fs->part_size > 0 && offset + (uint64_t)length > fs->part_size) return -EIO;
     int rc = fs->read_fn(fs->io_ctx, offset, length, buffer);
     return rc == 0 ? 0 : (rc > 0 ? -rc : rc);
+}
+
+int lfs_read_bytes(const legacyfs_t *fs, uint64_t offset, size_t length, void *buffer) {
+    return lfs_read_dev_bytes(fs, 0, offset, length, buffer);
+}
+
+size_t lfs_device_count(const legacyfs_t *fs) {
+    if (!fs) return 0;
+    if (fs->devices && fs->device_count > 0) return fs->device_count;
+    return fs->read_fn ? 1U : 0U;
+}
+
+uint64_t lfs_device_size(const legacyfs_t *fs, size_t dev_idx) {
+    if (!fs) return 0;
+    if (fs->devices && fs->device_count > 0) {
+        return dev_idx < fs->device_count ? fs->devices[dev_idx].size : 0;
+    }
+    return dev_idx == 0 ? fs->part_size : 0;
 }
 
 typedef struct {
@@ -285,23 +314,38 @@ static const legacyfs_ops_t *lfs_ops_for_kind(legacyfs_kind_t kind) {
     case LEGACYFS_KIND_UDF:      return &lfs_udf_ops;
     case LEGACYFS_KIND_F2FS:     return &lfs_f2fs_ops;
     case LEGACYFS_KIND_ZFS:      return &lfs_zfs_ops;
+    case LEGACYFS_KIND_BCACHEFS: return &lfs_bcachefs_ops;
     default:                     return NULL;
     }
 }
 
-int legacyfs_open_io(
-    legacyfs_read_fn read_fn,
-    void *io_ctx,
-    uint64_t partition_size,
+int legacyfs_open_multi_io(
+    const legacyfs_device_io_t *devices,
+    size_t device_count,
     legacyfs_kind_t forced_kind,
     legacyfs_t **out_fs
 ) {
-    if (!read_fn || !out_fs) return -EINVAL;
+    if (!devices || device_count == 0 || device_count > 256U || !out_fs) return -EINVAL;
     *out_fs = NULL;
+
+    /* Find at least one readable device */
+    size_t primary_idx = device_count;
+    for (size_t i = 0; i < device_count; i++) {
+        if (devices[i].read_fn != NULL) {
+            primary_idx = i;
+            break;
+        }
+    }
+    if (primary_idx == device_count) return -EINVAL;
 
     legacyfs_probe_info_t info;
     memset(&info, 0, sizeof(info));
-    int prc = legacyfs_probe_io(read_fn, io_ctx, partition_size, &info);
+    int prc = -ENOENT;
+    for (size_t i = 0; i < device_count; i++) {
+        if (!devices[i].read_fn) continue;
+        prc = legacyfs_probe_io(devices[i].read_fn, devices[i].io_ctx, devices[i].size, &info);
+        if (prc == 0) break;
+    }
     if (forced_kind != LEGACYFS_KIND_UNKNOWN) {
         info.kind = forced_kind;
         const legacyfs_format_desc_t *desc = legacyfs_describe_kind(forced_kind);
@@ -318,15 +362,29 @@ int legacyfs_open_io(
 
     legacyfs_t *fs = (legacyfs_t *)calloc(1, sizeof(legacyfs_t));
     if (!fs) return -ENOMEM;
-    fs->read_fn = read_fn;
-    fs->io_ctx = io_ctx;
+    fs->devices = (lfs_dev_slot_t *)calloc(device_count, sizeof(lfs_dev_slot_t));
+    if (!fs->devices) {
+        free(fs);
+        return -ENOMEM;
+    }
+    fs->device_count = device_count;
+    for (size_t i = 0; i < device_count; i++) {
+        fs->devices[i].read_fn = devices[i].read_fn;
+        fs->devices[i].io_ctx = devices[i].io_ctx;
+        fs->devices[i].size = devices[i].size;
+        fs->devices[i].owns_io_ctx = 0;
+    }
+
+    fs->read_fn = devices[primary_idx].read_fn;
+    fs->io_ctx = devices[primary_idx].io_ctx;
     fs->owns_io_ctx = 0;
-    fs->part_size = partition_size;
+    fs->part_size = devices[primary_idx].size;
     fs->info = info;
     fs->ops = ops;
 
     int mrc = ops->mount(fs);
     if (mrc != 0) {
+        free(fs->devices);
         free(fs);
         return mrc;
     }
@@ -335,24 +393,77 @@ int legacyfs_open_io(
     return 0;
 }
 
-int legacyfs_open_path(const char *path, legacyfs_kind_t forced_kind, legacyfs_t **out_fs) {
-    if (!path || !out_fs) return -EINVAL;
+int legacyfs_open_io(
+    legacyfs_read_fn read_fn,
+    void *io_ctx,
+    uint64_t partition_size,
+    legacyfs_kind_t forced_kind,
+    legacyfs_t **out_fs
+) {
+    if (!read_fn || !out_fs) return -EINVAL;
+    legacyfs_device_io_t dev = { read_fn, io_ctx, partition_size };
+    return legacyfs_open_multi_io(&dev, 1U, forced_kind, out_fs);
+}
+
+int legacyfs_open_paths(
+    const char *const *paths,
+    size_t path_count,
+    legacyfs_kind_t forced_kind,
+    legacyfs_t **out_fs
+) {
+    if (!paths || path_count == 0 || path_count > 256U || !out_fs) return -EINVAL;
     *out_fs = NULL;
 
-    lfs_fd_ctx_t *ctx = NULL;
-    int rc = lfs_open_fd_ctx(path, &ctx);
-    if (rc != 0) return rc;
+    lfs_fd_ctx_t **ctxs = (lfs_fd_ctx_t **)calloc(path_count, sizeof(lfs_fd_ctx_t *));
+    legacyfs_device_io_t *devs = (legacyfs_device_io_t *)calloc(path_count, sizeof(legacyfs_device_io_t));
+    if (!ctxs || !devs) {
+        free(ctxs);
+        free(devs);
+        return -ENOMEM;
+    }
+
+    int rc = 0;
+    for (size_t i = 0; i < path_count; i++) {
+        if (!paths[i] || !paths[i][0]) {
+            rc = -EINVAL;
+            break;
+        }
+        rc = lfs_open_fd_ctx(paths[i], &ctxs[i]);
+        if (rc != 0) break;
+        devs[i].read_fn = lfs_fd_read_cb;
+        devs[i].io_ctx = ctxs[i];
+        devs[i].size = ctxs[i]->size;
+    }
 
     legacyfs_t *fs = NULL;
-    rc = legacyfs_open_io(lfs_fd_read_cb, ctx, ctx->size, forced_kind, &fs);
+    if (rc == 0) {
+        rc = legacyfs_open_multi_io(devs, path_count, forced_kind, &fs);
+    }
+
     if (rc != 0) {
-        close(ctx->fd);
-        free(ctx);
+        for (size_t i = 0; i < path_count; i++) {
+            if (ctxs[i]) {
+                if (ctxs[i]->fd >= 0) close(ctxs[i]->fd);
+                free(ctxs[i]);
+            }
+        }
+        free(ctxs);
+        free(devs);
         return rc;
     }
-    fs->owns_io_ctx = 1;
+
+    for (size_t i = 0; i < path_count; i++) {
+        fs->devices[i].owns_io_ctx = 1;
+    }
+    free(ctxs);
+    free(devs);
     *out_fs = fs;
     return 0;
+}
+
+int legacyfs_open_path(const char *path, legacyfs_kind_t forced_kind, legacyfs_t **out_fs) {
+    if (!path || !out_fs) return -EINVAL;
+    return legacyfs_open_paths(&path, 1U, forced_kind, out_fs);
 }
 
 void legacyfs_close(legacyfs_t *fs) {
@@ -360,7 +471,16 @@ void legacyfs_close(legacyfs_t *fs) {
     if (fs->ops && fs->ops->unmount) {
         fs->ops->unmount(fs);
     }
-    if (fs->owns_io_ctx && fs->io_ctx) {
+    if (fs->devices) {
+        for (size_t i = 0; i < fs->device_count; i++) {
+            if (fs->devices[i].owns_io_ctx && fs->devices[i].io_ctx) {
+                lfs_fd_ctx_t *ctx = (lfs_fd_ctx_t *)fs->devices[i].io_ctx;
+                if (ctx->fd >= 0) close(ctx->fd);
+                free(ctx);
+            }
+        }
+        free(fs->devices);
+    } else if (fs->owns_io_ctx && fs->io_ctx) {
         lfs_fd_ctx_t *ctx = (lfs_fd_ctx_t *)fs->io_ctx;
         if (ctx->fd >= 0) close(ctx->fd);
         free(ctx);

@@ -1704,6 +1704,781 @@ static void test_zfs(void) {
     free(img.data);
 }
 
+/* 17. Synthetic Bcachefs test (bch_sb, clean roots, multi-level btree_ptr_v2, inode_v2/v3, dirent, inline_data, LZ4 extent) */
+static size_t bch_varint_encode(uint8_t *dst, uint64_t val) {
+    if (val < (1ULL << 7)) {
+        dst[0] = (uint8_t)((val << 1) | 1ULL);
+        return 1U;
+    }
+    if (val < (1ULL << 14)) {
+        uint16_t v = (uint16_t)((val << 2) | 2ULL);
+        put_le16(dst, v);
+        return 2U;
+    }
+    if (val < (1ULL << 28)) {
+        uint32_t v = (uint32_t)((val << 4) | 8ULL);
+        put_le32(dst, v);
+        return 4U;
+    }
+    dst[0] = 0U;
+    put_le64(dst + 1U, val);
+    return 9U;
+}
+
+static size_t bch_write_bkey_i(
+    uint8_t *dst,
+    uint8_t type,
+    uint64_t inode,
+    uint64_t offset,
+    uint32_t size_sec,
+    const void *val,
+    size_t val_len
+) {
+    size_t val_pad = (val_len + 7U) & ~7U;
+    size_t total = 40U + val_pad;
+    memset(dst, 0, total);
+    dst[0] = (uint8_t)(total / 8U);
+    dst[1] = 1U; /* KEY_FORMAT_CURRENT (unpacked) */
+    dst[2] = type;
+    put_le32(dst + 16U, size_sec);
+    put_le32(dst + 20U, 0U);      /* snapshot */
+    put_le64(dst + 24U, offset);  /* bpos.offset */
+    put_le64(dst + 32U, inode);   /* bpos.inode */
+    if (val && val_len > 0) memcpy(dst + 40U, val, val_len);
+    return total;
+}
+
+static uint64_t bch_make_ptr(uint64_t byte_off, uint8_t dev) {
+    return 1ULL | (((byte_off >> 9) & ((1ULL << 44) - 1ULL)) << 4) | ((uint64_t)dev << 48);
+}
+
+static void test_bcachefs(void) {
+    const size_t sz = 64U * 1024U;
+    mem_img_t img = { (uint8_t *)calloc(1, sz), sz };
+    assert(img.data != NULL);
+
+    /* Layout (block_size = 4096, btree_node_size = 4096):
+     *   0x1000 (4096):  Superblock (bch_sb) + BCH_SB_FIELD_members_v1 + BCH_SB_FIELD_clean
+     *   0x3000 (12288): Inodes btree internal root (level 1, KEY_TYPE_btree_ptr_v2 -> 0x4000)
+     *   0x4000 (16384): Inodes btree leaf (level 0): ino 4096 (root), 4097 (sub), 4098 (inline.txt), 4099 (bch.lnk), 4100 (data.bin)
+     *   0x5000 (20480): Dirents btree leaf (level 0): root -> sub, inline.txt, bch.lnk; sub -> data.bin
+     *   0x6000 (24576): Extents btree leaf (level 0): inline.txt (inline_data), bch.lnk (inline_data), data.bin (LZ4 extent -> 0x7000)
+     *   0x7000 (28672): LZ4-compressed data block for /sub/data.bin
+     */
+    static const uint8_t bch_magic[16] = {
+        0xc6, 0x85, 0x73, 0xf6, 0x66, 0xce, 0x90, 0xa9,
+        0xd9, 0x6a, 0x60, 0xcf, 0x80, 0x3d, 0xf7, 0xef
+    };
+    uint8_t *sb = img.data + 4096U;
+    put_le16(sb + 16U, 0x0100U);
+    memcpy(sb + 24U, bch_magic, 16U);
+    for (int i = 0; i < 16; i++) sb[40U + (size_t)i] = (uint8_t)(0xA0U + i);
+    memcpy(sb + 72U, "bcache-test", 11U);
+    put_le64(sb + 104U, 8ULL);
+    put_le16(sb + 120U, 8U); /* block_size = 8 * 512 = 4096 */
+    sb[122] = 0U; /* dev_idx */
+    sb[123] = 1U; /* nr_devices */
+    put_le64(sb + 144U, (8ULL << 12)); /* btree_node_size = 8 * 512 = 4096 */
+
+    /* Build variable fields starting at sb + 752 */
+    uint8_t *vf = sb + 752U;
+    size_t vpos = 0;
+
+    /* Field 1: BCH_SB_FIELD_members_v1 (8B hdr + 56B member = 64B = 8 u64s) */
+    put_le32(vf + vpos + 0U, 8U);
+    put_le32(vf + vpos + 4U, 1U); /* members_v1 */
+    put_le64(vf + vpos + 8U + 16U, 16ULL); /* nbuckets = 16 */
+    put_le16(vf + vpos + 8U + 26U, 8U);    /* bucket_size = 8 sectors (4096B) */
+    vpos += 64U;
+
+    /* Field 2: BCH_SB_FIELD_clean (type 11) with 3 BCH_JSET_ENTRY_btree_root entries */
+    size_t clean_start = vpos;
+    put_le32(vf + clean_start + 4U, 11U);
+    put_le64(vf + clean_start + 16U, 1ULL); /* journal_seq */
+    size_t cpos = clean_start + 24U;
+
+    /* Root 0: extents (btree_id=0, level=0, ptr -> 0x6000) */
+    uint8_t ptr_v2_ext[40];
+    memset(ptr_v2_ext, 0, sizeof(ptr_v2_ext));
+    put_le64(ptr_v2_ext + 32U, bch_make_ptr(0x6000ULL, 0U));
+    size_t rk_ext = bch_write_bkey_i(vf + cpos + 8U, 18U, UINT64_MAX, UINT64_MAX, 0U, ptr_v2_ext, sizeof(ptr_v2_ext));
+    put_le16(vf + cpos + 0U, (uint16_t)(rk_ext / 8U));
+    vf[cpos + 2U] = 0U; /* BTREE_ID_extents */
+    vf[cpos + 3U] = 0U; /* level 0 */
+    vf[cpos + 4U] = 1U; /* BCH_JSET_ENTRY_btree_root */
+    cpos += 8U + rk_ext;
+
+    /* Root 1: inodes (btree_id=1, level=1 internal root -> 0x3000) */
+    uint8_t ptr_v2_ino[40];
+    memset(ptr_v2_ino, 0, sizeof(ptr_v2_ino));
+    put_le64(ptr_v2_ino + 32U, bch_make_ptr(0x3000ULL, 0U));
+    size_t rk_ino = bch_write_bkey_i(vf + cpos + 8U, 18U, 0ULL, UINT64_MAX, 0U, ptr_v2_ino, sizeof(ptr_v2_ino));
+    put_le16(vf + cpos + 0U, (uint16_t)(rk_ino / 8U));
+    vf[cpos + 2U] = 1U; /* BTREE_ID_inodes */
+    vf[cpos + 3U] = 1U; /* level 1 */
+    vf[cpos + 4U] = 1U; /* BCH_JSET_ENTRY_btree_root */
+    cpos += 8U + rk_ino;
+
+    /* Root 2: dirents (btree_id=2, level=0 -> 0x5000) */
+    uint8_t ptr_dir[8];
+    put_le64(ptr_dir, bch_make_ptr(0x5000ULL, 0U));
+    size_t rk_dir = bch_write_bkey_i(vf + cpos + 8U, 5U /* btree_ptr */, UINT64_MAX, UINT64_MAX, 0U, ptr_dir, sizeof(ptr_dir));
+    put_le16(vf + cpos + 0U, (uint16_t)(rk_dir / 8U));
+    vf[cpos + 2U] = 2U; /* BTREE_ID_dirents */
+    vf[cpos + 3U] = 0U; /* level 0 */
+    vf[cpos + 4U] = 1U; /* BCH_JSET_ENTRY_btree_root */
+    cpos += 8U + rk_dir;
+
+    put_le32(vf + clean_start + 0U, (uint32_t)((cpos - clean_start) / 8U));
+    vpos = cpos;
+    put_le32(sb + 124U, (uint32_t)(vpos / 8U));
+
+    /* Inodes internal node (level 1) at 0x3000 pointing to leaf at 0x4000 */
+    uint8_t *ino_root = img.data + 0x3000U;
+    put_le64(ino_root + 136U, 11ULL); /* bset.seq */
+    uint8_t leaf_ptr_v2[40];
+    memset(leaf_ptr_v2, 0, sizeof(leaf_ptr_v2));
+    put_le64(leaf_ptr_v2 + 16U, 4096ULL); /* min_key.offset = 4096 */
+    put_le64(leaf_ptr_v2 + 32U, bch_make_ptr(0x4000ULL, 0U));
+    size_t ir_len = bch_write_bkey_i(ino_root + 160U, 18U, 0ULL, 5000ULL, 0U, leaf_ptr_v2, sizeof(leaf_ptr_v2));
+    put_le16(ino_root + 136U + 22U, (uint16_t)(ir_len / 8U));
+
+    /* Payloads */
+    const char *inline_msg = "Bcachefs inline_data file content!";
+    const char *ext_msg    = "Bcachefs LZ4-compressed extent payload inside /sub/data.bin!";
+    const char *lnk_target = "sub/data.bin";
+
+    /* Write LZ4 block at 0x7000 (4-byte LE compressed length + literal-only LZ4 block) */
+    uint8_t *lz4_blk = img.data + 0x7000U;
+    size_t emlen = strlen(ext_msg);
+    put_le32(lz4_blk + 0U, (uint32_t)(2U + emlen));
+    lz4_blk[4] = 0xF0U;
+    lz4_blk[5] = (uint8_t)(emlen - 15U);
+    memcpy(lz4_blk + 6U, ext_msg, emlen);
+
+    /* Inodes leaf node (level 0) at 0x4000 */
+    uint8_t *ino_leaf = img.data + 0x4000U;
+    put_le64(ino_leaf + 136U, 12ULL);
+    size_t ipos = 0;
+
+    /* Helper lambda-like macro for inode_v3 (type 29) and inode_v2 (type 23) */
+    {
+        uint8_t v3[96];
+        memset(v3, 0, sizeof(v3));
+        put_le64(v3 + 32U, 0ULL);
+        put_le16(v3 + 48U, (uint16_t)(S_IFDIR | 0755U));
+        size_t vp = 50U;
+        vp += bch_varint_encode(v3 + vp, 1700000000ULL); /* atime */
+        vp += bch_varint_encode(v3 + vp, 1700000000ULL); /* ctime */
+        vp += bch_varint_encode(v3 + vp, 1700000000ULL); /* mtime */
+        vp += bch_varint_encode(v3 + vp, 1700000000ULL); /* otime */
+        vp += bch_varint_encode(v3 + vp, 1000ULL);       /* uid */
+        vp += bch_varint_encode(v3 + vp, 1000ULL);       /* gid */
+        vp += bch_varint_encode(v3 + vp, 1ULL);          /* nlink (+2 for dir = 3) */
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4096ULL, 0U, v3, vp);
+
+        /* sub dir (ino 4097) */
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4097ULL, 0U, v3, vp);
+
+        /* data.bin (ino 4100, inode_v3) */
+        put_le64(v3 + 24U, 1ULL);
+        put_le64(v3 + 32U, emlen);
+        put_le16(v3 + 48U, (uint16_t)(S_IFREG | 0644U));
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4100ULL, 0U, v3, vp);
+    }
+    {
+        /* inline.txt (ino 4098, inode_v2) */
+        uint8_t v2[96];
+        memset(v2, 0, sizeof(v2));
+        put_le16(v2 + 20U, (uint16_t)(S_IFREG | 0644U));
+        size_t vp = 22U;
+        vp += bch_varint_encode(v2 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v2 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v2 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v2 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v2 + vp, strlen(inline_msg)); /* bi_size */
+        vp += bch_varint_encode(v2 + vp, 1ULL);               /* bi_sectors */
+        vp += bch_varint_encode(v2 + vp, 1000ULL);            /* uid */
+        vp += bch_varint_encode(v2 + vp, 1000ULL);            /* gid */
+        vp += bch_varint_encode(v2 + vp, 0ULL);               /* nlink */
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 23U, 0ULL, 4098ULL, 0U, v2, vp);
+
+        /* bch.lnk (ino 4099, inode_v2) */
+        memset(v2, 0, sizeof(v2));
+        put_le16(v2 + 20U, (uint16_t)(S_IFLNK | 0777U));
+        vp = 22U;
+        vp += bch_varint_encode(v2 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v2 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v2 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v2 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v2 + vp, strlen(lnk_target));
+        vp += bch_varint_encode(v2 + vp, 1ULL);
+        vp += bch_varint_encode(v2 + vp, 1000ULL);
+        vp += bch_varint_encode(v2 + vp, 1000ULL);
+        vp += bch_varint_encode(v2 + vp, 0ULL);
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 23U, 0ULL, 4099ULL, 0U, v2, vp);
+    }
+    put_le16(ino_leaf + 136U + 22U, (uint16_t)(ipos / 8U));
+
+    /* Dirents leaf node at 0x5000 */
+    uint8_t *dir_leaf = img.data + 0x5000U;
+    put_le64(dir_leaf + 136U, 13ULL);
+    size_t dpos = 0;
+    {
+        uint8_t de[64];
+        memset(de, 0, sizeof(de));
+        put_le64(de, 4097ULL); de[8] = 4U; memcpy(de + 9U, "sub", 3U);
+        dpos += bch_write_bkey_i(dir_leaf + 160U + dpos, 10U, 4096ULL, 1ULL, 0U, de, 12U);
+
+        memset(de, 0, sizeof(de));
+        put_le64(de, 4098ULL); de[8] = 8U; memcpy(de + 9U, "inline.txt", 10U);
+        dpos += bch_write_bkey_i(dir_leaf + 160U + dpos, 10U, 4096ULL, 2ULL, 0U, de, 19U);
+
+        memset(de, 0, sizeof(de));
+        put_le64(de, 4099ULL); de[8] = 10U; memcpy(de + 9U, "bch.lnk", 7U);
+        dpos += bch_write_bkey_i(dir_leaf + 160U + dpos, 10U, 4096ULL, 3ULL, 0U, de, 16U);
+
+        memset(de, 0, sizeof(de));
+        put_le64(de, 4100ULL); de[8] = 8U; memcpy(de + 9U, "data.bin", 8U);
+        dpos += bch_write_bkey_i(dir_leaf + 160U + dpos, 10U, 4097ULL, 1ULL, 0U, de, 17U);
+    }
+    put_le16(dir_leaf + 136U + 22U, (uint16_t)(dpos / 8U));
+
+    /* Extents leaf node at 0x6000 */
+    uint8_t *ext_leaf = img.data + 0x6000U;
+    put_le64(ext_leaf + 136U, 14ULL);
+    size_t epos = 0;
+    epos += bch_write_bkey_i(ext_leaf + 160U + epos, 17U /* inline_data */, 4098ULL, 1ULL, 1U, inline_msg, strlen(inline_msg));
+    epos += bch_write_bkey_i(ext_leaf + 160U + epos, 17U /* inline_data */, 4099ULL, 1ULL, 1U, lnk_target, strlen(lnk_target));
+
+    /* Extent for 4100 (/sub/data.bin): crc32 entry (LZ4=3, comp=1 sec, uncomp=8 sec) + ptr to 0x7000 */
+    uint8_t ext_val[16];
+    uint64_t crc32_entry = (1ULL << 1) | (3ULL << 9) | (0ULL << 16) | (7ULL << 23);
+    put_le64(ext_val + 0U, crc32_entry);
+    put_le64(ext_val + 8U, bch_make_ptr(0x7000ULL, 0U));
+    epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U /* extent */, 4100ULL, 8ULL, 8U, ext_val, sizeof(ext_val));
+    put_le16(ext_leaf + 136U + 22U, (uint16_t)(epos / 8U));
+
+    /* Probe verification */
+    legacyfs_probe_info_t pinfo;
+    assert(legacyfs_probe_io(mem_read_cb, &img, img.size, &pinfo) == 0);
+    assert(pinfo.kind == LEGACYFS_KIND_BCACHEFS);
+    assert(pinfo.can_mount_ro == 1);
+    assert(strcmp(pinfo.label, "bcache-test") == 0);
+    assert(pinfo.block_size == 4096U);
+
+    /* Mount & read verification */
+    legacyfs_t *fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BCACHEFS, &fs) == 0);
+    assert(legacyfs_root_ino(fs) == 4096ULL);
+
+    legacyfs_statfs_t sfs;
+    assert(legacyfs_statfs(fs, &sfs) == 0);
+    assert(sfs.block_size == 4096U);
+    assert(sfs.total_blocks == 16ULL);
+
+    char rbuf[256];
+    size_t got = 0;
+    uint64_t ino = 0;
+
+    assert(legacyfs_lookup_path(fs, "/inline.txt", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, sizeof(rbuf), rbuf, &got) == 0);
+    assert(got == strlen(inline_msg) && memcmp(rbuf, inline_msg, got) == 0);
+
+    assert(legacyfs_lookup_path(fs, "/sub/data.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, sizeof(rbuf), rbuf, &got) == 0);
+    assert(got == strlen(ext_msg) && memcmp(rbuf, ext_msg, got) == 0);
+
+    assert(legacyfs_lookup_path(fs, "/bch.lnk", &ino) == 0);
+    size_t llen = 0;
+    assert(legacyfs_readlink(fs, ino, rbuf, sizeof(rbuf), &llen) == 0);
+    assert(llen == strlen(lnk_target) && strcmp(rbuf, lnk_target) == 0);
+
+    assert(legacyfs_lookup_path(fs, "/does-not-exist", &ino) == -ENOENT);
+
+    legacyfs_close(fs);
+    free(img.data);
+}
+
+/* 18. Multi-vdev OpenZFS tests (2-disk stripe, 3-disk RAID-Z1 healthy + degraded + corrupt, 4-disk RAID-Z2) */
+static size_t zfs_xdr_put_u64(uint8_t *p, const char *name, uint64_t val) {
+    size_t nlen = strlen(name);
+    size_t npad = (nlen + 3U) & ~3U;
+    size_t enc = 8U + 4U + npad + 8U + 8U;
+    put_be32(p + 0U, (uint32_t)enc);
+    put_be32(p + 4U, (uint32_t)enc);
+    put_be32(p + 8U, (uint32_t)nlen);
+    memcpy(p + 12U, name, nlen);
+    put_be32(p + 12U + npad, 8U); /* DATA_TYPE_UINT64 */
+    put_be32(p + 16U + npad, 1U);
+    put_be64(p + 20U + npad, val);
+    return enc;
+}
+
+static size_t zfs_xdr_put_str(uint8_t *p, const char *name, const char *val) {
+    size_t nlen = strlen(name);
+    size_t npad = (nlen + 3U) & ~3U;
+    size_t vlen = strlen(val);
+    size_t vpad = (vlen + 3U) & ~3U;
+    size_t enc = 8U + 4U + npad + 8U + 4U + vpad;
+    put_be32(p + 0U, (uint32_t)enc);
+    put_be32(p + 4U, (uint32_t)enc);
+    put_be32(p + 8U, (uint32_t)nlen);
+    memcpy(p + 12U, name, nlen);
+    put_be32(p + 12U + npad, 9U); /* DATA_TYPE_STRING */
+    put_be32(p + 16U + npad, 1U);
+    put_be32(p + 20U + npad, (uint32_t)vlen);
+    memcpy(p + 24U + npad, val, vlen);
+    return enc;
+}
+
+static size_t zfs_xdr_build_vdev_tree(
+    uint8_t *dst,
+    const char *type,
+    uint64_t id,
+    uint64_t guid,
+    uint64_t ashift,
+    uint64_t nparity,
+    const uint64_t *child_guids,
+    size_t child_count
+) {
+    size_t pos = 0;
+    put_be32(dst + pos + 0U, 0U); /* nvl_version */
+    put_be32(dst + pos + 4U, 1U); /* nvl_nvflag */
+    pos += 8U;
+    pos += zfs_xdr_put_str(dst + pos, "type", type);
+    pos += zfs_xdr_put_u64(dst + pos, "id", id);
+    pos += zfs_xdr_put_u64(dst + pos, "guid", guid);
+    pos += zfs_xdr_put_u64(dst + pos, "ashift", ashift);
+    if (nparity > 0) {
+        pos += zfs_xdr_put_u64(dst + pos, "nparity", nparity);
+    }
+    if (child_count > 0 && child_guids) {
+        uint8_t *arr = dst + pos;
+        size_t nlen = 8U; /* "children" */
+        put_be32(arr + 8U, (uint32_t)nlen);
+        memcpy(arr + 12U, "children", nlen);
+        put_be32(arr + 20U, 20U); /* DATA_TYPE_NVLIST_ARRAY */
+        put_be32(arr + 24U, (uint32_t)child_count);
+        size_t cpos = 28U;
+        for (size_t i = 0; i < child_count; i++) {
+            put_be32(arr + cpos + 0U, 0U);
+            put_be32(arr + cpos + 4U, 1U);
+            cpos += 8U;
+            cpos += zfs_xdr_put_str(arr + cpos, "type", "disk");
+            cpos += zfs_xdr_put_u64(arr + cpos, "id", i);
+            cpos += zfs_xdr_put_u64(arr + cpos, "guid", child_guids[i]);
+            put_be32(arr + cpos + 0U, 0U);
+            put_be32(arr + cpos + 4U, 0U);
+            cpos += 8U;
+        }
+        put_be32(arr + 0U, (uint32_t)cpos);
+        put_be32(arr + 4U, (uint32_t)cpos);
+        pos += cpos;
+    }
+    put_be32(dst + pos + 0U, 0U);
+    put_be32(dst + pos + 4U, 0U);
+    pos += 8U;
+    return pos;
+}
+
+static void zfs_write_label_nvlist(
+    uint8_t *disk,
+    const char *pool_name,
+    uint64_t pool_guid,
+    uint64_t dev_guid,
+    uint64_t top_guid,
+    const char *vdev_type,
+    uint64_t vdev_id,
+    uint64_t ashift,
+    uint64_t nparity,
+    const uint64_t *child_guids,
+    size_t child_count
+) {
+    uint8_t *nvl = disk + 16384U;
+    nvl[0] = 1U; /* NV_ENCODE_XDR */
+    nvl[1] = 1U;
+    put_be32(nvl + 4U, 0U);
+    put_be32(nvl + 8U, 1U);
+    size_t pos = 12U;
+    pos += zfs_xdr_put_str(nvl + pos, "name", pool_name);
+    pos += zfs_xdr_put_u64(nvl + pos, "pool_guid", pool_guid);
+    pos += zfs_xdr_put_u64(nvl + pos, "guid", dev_guid);
+    pos += zfs_xdr_put_u64(nvl + pos, "top_guid", top_guid);
+
+    /* Embedded vdev_tree nvlist */
+    uint8_t tree_buf[2048];
+    memset(tree_buf, 0, sizeof(tree_buf));
+    size_t tlen = zfs_xdr_build_vdev_tree(tree_buf, vdev_type, vdev_id, top_guid, ashift, nparity, child_guids, child_count);
+    uint8_t *vp = nvl + pos;
+    size_t nlen = 9U; /* "vdev_tree" */
+    size_t npad = 12U;
+    size_t enc = 8U + 4U + npad + 8U + tlen;
+    put_be32(vp + 0U, (uint32_t)enc);
+    put_be32(vp + 4U, (uint32_t)enc);
+    put_be32(vp + 8U, (uint32_t)nlen);
+    memcpy(vp + 12U, "vdev_tree", nlen);
+    put_be32(vp + 12U + npad, 19U); /* DATA_TYPE_NVLIST */
+    put_be32(vp + 16U + npad, 1U);
+    memcpy(vp + 20U + npad, tree_buf, tlen);
+    pos += enc;
+    put_be32(nvl + pos + 0U, 0U);
+    put_be32(nvl + pos + 4U, 0U);
+}
+
+static void zfs_make_bp_vdev(
+    uint8_t *bp,
+    const uint8_t *phys_blk,
+    uint32_t vdev_id,
+    uint64_t dva_byte_off,
+    uint32_t lsize,
+    uint32_t psize,
+    uint8_t compress,
+    uint8_t obj_type,
+    uint64_t txg
+) {
+    zfs_make_bp(bp, phys_blk, dva_byte_off, lsize, psize, compress, obj_type, 0U, txg);
+    put_le64(bp + 0U, ((uint64_t)vdev_id << 32) | (psize >> 9));
+}
+
+/* Write a logical block into RAID-Z1/Z2 disks using OpenZFS column geometry + P XOR parity */
+static void zfs_raidz_write_block(
+    uint8_t **disks,
+    size_t dcols,
+    size_t nparity,
+    uint8_t ashift,
+    uint64_t dva_off,
+    const uint8_t *data,
+    size_t psize
+) {
+    const uint64_t data_base = 0x400000ULL;
+    uint64_t sector = 1ULL << ashift;
+    uint64_t b = dva_off >> ashift;
+    uint64_t s = ((uint64_t)psize + sector - 1ULL) >> ashift;
+    uint64_t f = b % dcols;
+    uint64_t o = (b / dcols) << ashift;
+    uint64_t q = s / (dcols - nparity);
+    uint64_t r = s - q * (dcols - nparity);
+    uint64_t bc = (r == 0) ? 0ULL : (r + nparity);
+    size_t acols = (size_t)((q == 0) ? bc : dcols);
+
+    uint32_t devidx[8];
+    uint64_t coff[8];
+    size_t csz[8];
+    for (size_t c = 0; c < acols; c++) {
+        uint64_t ci = f + c;
+        devidx[c] = (uint32_t)(ci % dcols);
+        coff[c] = o + ((ci >= dcols) ? sector : 0ULL);
+        csz[c] = (size_t)((q + (c < bc ? 1ULL : 0ULL)) << ashift);
+    }
+    if (nparity == 1U && (dva_off & (1ULL << 20)) != 0ULL && acols >= 2U) {
+        uint32_t td = devidx[0]; uint64_t to = coff[0];
+        devidx[0] = devidx[1]; coff[0] = coff[1];
+        devidx[1] = td; coff[1] = to;
+    }
+
+    /* Write data columns and accumulate P XOR parity into col 0 */
+    uint8_t *p_buf = (uint8_t *)calloc(1, csz[0]);
+    assert(p_buf != NULL);
+    size_t pos = 0;
+    for (size_t c = nparity; c < acols; c++) {
+        uint8_t *dst = disks[devidx[c]] + data_base + coff[c];
+        memset(dst, 0, csz[c]);
+        size_t take = (pos < psize) ? (psize - pos) : 0U;
+        if (take > csz[c]) take = csz[c];
+        if (take > 0) memcpy(dst, data + pos, take);
+        pos += take;
+        for (size_t i = 0; i < csz[c]; i++) p_buf[i] ^= dst[i];
+    }
+    memcpy(disks[devidx[0]] + data_base + coff[0], p_buf, csz[0]);
+    free(p_buf);
+}
+
+/* Build minimal ZPL pool blocks in a caller-provided logical pool buffer (12 x 4096B),
+ * returning a pointer to the MOS rootbp. */
+static void zfs_build_simple_pool_blocks(
+    uint8_t *blks,          /* 8 * 4096B: 0=mos_os, 1=mos_dnarr, 2=mos_zap1, 3=zpl_os, 4=zpl_dnarr, 5=zpl_mn, 6=zpl_rdir, 7=file_blk */
+    uint32_t file_vdev_id,
+    uint64_t file_dva_off,
+    const char *filename,
+    const char *content,
+    uint8_t out_rootbp[128]
+) {
+    uint8_t *mos_os    = blks + 0U * 4096U;
+    uint8_t *mos_dnarr = blks + 1U * 4096U;
+    uint8_t *mos_zap1  = blks + 2U * 4096U;
+    uint8_t *zpl_os    = blks + 3U * 4096U;
+    uint8_t *zpl_dnarr = blks + 4U * 4096U;
+    uint8_t *zpl_mn    = blks + 5U * 4096U;
+    uint8_t *zpl_rdir  = blks + 6U * 4096U;
+    uint8_t *zpl_fblk  = blks + 7U * 4096U;
+
+    size_t clen = strlen(content);
+    memcpy(zpl_fblk, content, clen);
+
+    zfs_mzap_add(zpl_rdir, 0, filename, (8ULL << 60) | 3ULL);
+    zfs_mzap_add(zpl_mn, 0, "ROOT", 2ULL);
+
+    #define INIT_DN(arr, oid, ot, nbp, btype, blen, blksz, maxblk) do { \
+        uint8_t *dn = (arr) + (size_t)(oid) * 512U; \
+        dn[0] = (ot); dn[1] = 17U; dn[2] = 1U; dn[3] = (nbp); dn[4] = (btype); \
+        put_le16(dn + 8, (uint16_t)((blksz) / 512U)); \
+        put_le16(dn + 10, (blen)); \
+        put_le64(dn + 16, (maxblk)); \
+    } while (0)
+
+    INIT_DN(zpl_dnarr, 1, 21U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp_vdev(zpl_dnarr + 1 * 512U + 64U, zpl_mn, 0U, 0x5000ULL, 4096U, 4096U, 2U, 21U, 10ULL);
+
+    /* Legacy znode_phys_t (DMU_OT_ZNODE = 17) for root dir (obj 2) and file (obj 3) */
+    INIT_DN(zpl_dnarr, 2, 20U, 1U, 17U, 176U, 4096U, 0ULL);
+    zfs_make_bp_vdev(zpl_dnarr + 2 * 512U + 64U, zpl_rdir, 0U, 0x6000ULL, 4096U, 4096U, 2U, 20U, 10ULL);
+    put_le64(zpl_dnarr + 2 * 512U + 192U + 72U, S_IFDIR | 0755ULL);
+    put_le64(zpl_dnarr + 2 * 512U + 192U + 96U, 2ULL);
+
+    INIT_DN(zpl_dnarr, 3, 19U, 1U, 17U, 176U, 4096U, 0ULL);
+    zfs_make_bp_vdev(zpl_dnarr + 3 * 512U + 64U, zpl_fblk, file_vdev_id, file_dva_off, 4096U, 4096U, 2U, 19U, 10ULL);
+    put_le64(zpl_dnarr + 3 * 512U + 192U + 72U, S_IFREG | 0644ULL);
+    put_le64(zpl_dnarr + 3 * 512U + 192U + 80U, clen);
+    put_le64(zpl_dnarr + 3 * 512U + 192U + 96U, 1ULL);
+
+    INIT_DN(zpl_os, 0, 10U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp_vdev(zpl_os + 64U, zpl_dnarr, 0U, 0x4000ULL, 4096U, 4096U, 2U, 10U, 10ULL);
+
+    zfs_mzap_add(mos_zap1, 0, "root_dataset", 2ULL);
+    INIT_DN(mos_dnarr, 1, 1U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp_vdev(mos_dnarr + 1 * 512U + 64U, mos_zap1, 0U, 0x2000ULL, 4096U, 4096U, 2U, 1U, 10ULL);
+
+    INIT_DN(mos_dnarr, 2, 12U, 1U, 12U, 256U, 512U, 0ULL);
+    put_le64(mos_dnarr + 2 * 512U + 192U + 8U, 3ULL);
+
+    INIT_DN(mos_dnarr, 3, 16U, 1U, 16U, 320U, 512U, 0ULL);
+    zfs_make_bp_vdev(mos_dnarr + 3 * 512U + 192U + 128U, zpl_os, 0U, 0x3000ULL, 4096U, 4096U, 2U, 11U, 10ULL);
+
+    INIT_DN(mos_os, 0, 10U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp_vdev(mos_os + 64U, mos_dnarr, 0U, 0x1000ULL, 4096U, 4096U, 2U, 10U, 10ULL);
+
+    #undef INIT_DN
+    zfs_make_bp_vdev(out_rootbp, mos_os, 0U, 0x0000ULL, 4096U, 4096U, 2U, 11U, 10ULL);
+}
+
+static void test_zfs_multivdev(void) {
+    const size_t data_base = 0x400000U;
+    const size_t dsz = data_base + 256U * 1024U;
+
+    /* --- 18a: 2-disk striped pool (vdev 0 + vdev 1) --- */
+    {
+        mem_img_t d0 = { (uint8_t *)calloc(1, dsz), dsz };
+        mem_img_t d1 = { (uint8_t *)calloc(1, dsz), dsz };
+        assert(d0.data && d1.data);
+
+        zfs_write_label_nvlist(d0.data, "stripepool", 0xAAAA1111ULL, 0xD000ULL, 0xD000ULL, "disk", 0ULL, 9ULL, 0ULL, NULL, 0U);
+        zfs_write_label_nvlist(d1.data, "stripepool", 0xAAAA1111ULL, 0xD001ULL, 0xD001ULL, "disk", 1ULL, 9ULL, 0ULL, NULL, 0U);
+
+        uint8_t *blks = (uint8_t *)calloc(8U, 4096U);
+        assert(blks != NULL);
+        const char *msg = "Striped across top-level vdev 1 in a 2-disk OpenZFS pool!";
+        uint8_t rootbp[128];
+        zfs_build_simple_pool_blocks(blks, 1U /* vdev 1 */, 0x2000ULL, "striped.txt", msg, rootbp);
+
+        /* Copy metadata blocks (0..6) to disk 0 and file block (7) to disk 1 at dva 0x2000 */
+        memcpy(d0.data + data_base + 0x0000U, blks, 7U * 4096U);
+        memcpy(d1.data + data_base + 0x2000U, blks + 7U * 4096U, 4096U);
+        free(blks);
+
+        uint8_t *ub = d0.data + 131072U;
+        put_le64(ub + 0U, 0x00bab10cULL);
+        put_le64(ub + 8U, 5000ULL);
+        put_le64(ub + 16U, 10ULL);
+        memcpy(ub + 40U, rootbp, 128U);
+
+        legacyfs_device_io_t devs[2] = {
+            { mem_read_cb, &d0, d0.size },
+            { mem_read_cb, &d1, d1.size }
+        };
+        legacyfs_t *fs = NULL;
+        assert(legacyfs_open_multi_io(devs, 2U, LEGACYFS_KIND_ZFS, &fs) == 0);
+        uint64_t ino = 0;
+        assert(legacyfs_lookup_path(fs, "/striped.txt", &ino) == 0);
+        char buf[128];
+        size_t got = 0;
+        assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+        assert(got == strlen(msg) && memcmp(buf, msg, got) == 0);
+        legacyfs_close(fs);
+        free(d0.data);
+        free(d1.data);
+    }
+
+    /* --- 18b: 3-disk RAID-Z1 (nparity = 1) — healthy, missing-disk degraded, and silent corruption --- */
+    {
+        mem_img_t disks[3];
+        uint8_t *dptrs[3];
+        uint64_t cguids[3] = { 0xA100ULL, 0xA101ULL, 0xA102ULL };
+        for (int i = 0; i < 3; i++) {
+            disks[i].data = (uint8_t *)calloc(1, dsz);
+            disks[i].size = dsz;
+            assert(disks[i].data != NULL);
+            dptrs[i] = disks[i].data;
+            zfs_write_label_nvlist(disks[i].data, "rz1pool", 0xBBBB2222ULL, cguids[i], 0xF100ULL,
+                                   "raidz", 0ULL, 9ULL, 1ULL, cguids, 3U);
+        }
+
+        uint8_t *blks = (uint8_t *)calloc(8U, 4096U);
+        assert(blks != NULL);
+        const char *msg = "RAID-Z1 3-disk stripe with XOR parity reconstruction!";
+        uint8_t rootbp[128];
+        /* Place each 4096B block at spaced DVAs (0x0000, 0x1000, ..., 0x7000) — note RAID-Z1 4KB takes 6KB (12 sectors),
+         * so use 0x0000..0x7000 spaced by 0x4000? Wait: our helper puts MOS/ZPL at 0x0000..0x6000 (4KB apart).
+         * Wait: 4096B = 8 data sectors + 4 parity sectors = 12 sectors = 6144B! So 0x1000 spacing would overlap in RAID-Z!
+         * Let's keep metadata at 0x0000..0x6000 only when non-overlapping! Let's write all 8 blocks with 0x2000 (8KB) spacing! */
+        uint8_t *mos_os    = blks + 0U * 4096U;
+        uint8_t *mos_dnarr = blks + 1U * 4096U;
+        uint8_t *mos_zap1  = blks + 2U * 4096U;
+        uint8_t *zpl_os    = blks + 3U * 4096U;
+        uint8_t *zpl_dnarr = blks + 4U * 4096U;
+        uint8_t *zpl_mn    = blks + 5U * 4096U;
+        uint8_t *zpl_rdir  = blks + 6U * 4096U;
+        uint8_t *zpl_fblk  = blks + 7U * 4096U;
+        memcpy(zpl_fblk, msg, strlen(msg));
+        zfs_mzap_add(zpl_rdir, 0, "raidz1.txt", (8ULL << 60) | 3ULL);
+        zfs_mzap_add(zpl_mn, 0, "ROOT", 2ULL);
+
+        /* Space DVAs by 0x4000 (16 KiB) so 4 KiB blocks + parity never overlap on RAID-Z1 or RAID-Z2 */
+        #define RZ_DN(arr, oid, ot, nbp, btype, blen, blksz, maxblk) do { \
+            uint8_t *dn = (arr) + (size_t)(oid) * 512U; \
+            dn[0] = (ot); dn[1] = 17U; dn[2] = 1U; dn[3] = (nbp); dn[4] = (btype); \
+            put_le16(dn + 8, (uint16_t)((blksz) / 512U)); \
+            put_le16(dn + 10, (blen)); \
+            put_le64(dn + 16, (maxblk)); \
+        } while (0)
+        RZ_DN(zpl_dnarr, 1, 21U, 1U, 0U, 0U, 4096U, 0ULL);
+        zfs_make_bp_vdev(zpl_dnarr + 1 * 512U + 64U, zpl_mn, 0U, 5ULL * 0x4000ULL, 4096U, 4096U, 2U, 21U, 11ULL);
+        RZ_DN(zpl_dnarr, 2, 20U, 1U, 17U, 176U, 4096U, 0ULL);
+        zfs_make_bp_vdev(zpl_dnarr + 2 * 512U + 64U, zpl_rdir, 0U, 6ULL * 0x4000ULL, 4096U, 4096U, 2U, 20U, 11ULL);
+        put_le64(zpl_dnarr + 2 * 512U + 192U + 72U, S_IFDIR | 0755ULL);
+        put_le64(zpl_dnarr + 2 * 512U + 192U + 96U, 2ULL);
+        RZ_DN(zpl_dnarr, 3, 19U, 1U, 17U, 176U, 4096U, 0ULL);
+        zfs_make_bp_vdev(zpl_dnarr + 3 * 512U + 64U, zpl_fblk, 0U, 7ULL * 0x4000ULL, 4096U, 4096U, 2U, 19U, 11ULL);
+        put_le64(zpl_dnarr + 3 * 512U + 192U + 72U, S_IFREG | 0644ULL);
+        put_le64(zpl_dnarr + 3 * 512U + 192U + 80U, strlen(msg));
+        put_le64(zpl_dnarr + 3 * 512U + 192U + 96U, 1ULL);
+        RZ_DN(zpl_os, 0, 10U, 1U, 0U, 0U, 4096U, 0ULL);
+        zfs_make_bp_vdev(zpl_os + 64U, zpl_dnarr, 0U, 4ULL * 0x4000ULL, 4096U, 4096U, 2U, 10U, 11ULL);
+        zfs_mzap_add(mos_zap1, 0, "root_dataset", 2ULL);
+        RZ_DN(mos_dnarr, 1, 1U, 1U, 0U, 0U, 4096U, 0ULL);
+        zfs_make_bp_vdev(mos_dnarr + 1 * 512U + 64U, mos_zap1, 0U, 2ULL * 0x4000ULL, 4096U, 4096U, 2U, 1U, 11ULL);
+        RZ_DN(mos_dnarr, 2, 12U, 1U, 12U, 256U, 512U, 0ULL);
+        put_le64(mos_dnarr + 2 * 512U + 192U + 8U, 3ULL);
+        RZ_DN(mos_dnarr, 3, 16U, 1U, 16U, 320U, 512U, 0ULL);
+        zfs_make_bp_vdev(mos_dnarr + 3 * 512U + 192U + 128U, zpl_os, 0U, 3ULL * 0x4000ULL, 4096U, 4096U, 2U, 11U, 11ULL);
+        RZ_DN(mos_os, 0, 10U, 1U, 0U, 0U, 4096U, 0ULL);
+        zfs_make_bp_vdev(mos_os + 64U, mos_dnarr, 0U, 1ULL * 0x4000ULL, 4096U, 4096U, 2U, 10U, 11ULL);
+        zfs_make_bp_vdev(rootbp, mos_os, 0U, 0ULL * 0x4000ULL, 4096U, 4096U, 2U, 11U, 11ULL);
+
+        for (size_t bi = 0; bi < 8U; bi++) {
+            zfs_raidz_write_block(dptrs, 3U, 1U, 9U, bi * 0x4000ULL, blks + bi * 4096U, 4096U);
+        }
+        for (int i = 0; i < 3; i++) {
+            uint8_t *ub = disks[i].data + 131072U;
+            put_le64(ub + 0U, 0x00bab10cULL);
+            put_le64(ub + 8U, 5000ULL);
+            put_le64(ub + 16U, 11ULL);
+            memcpy(ub + 40U, rootbp, 128U);
+        }
+
+        /* Healthy 3-disk RAID-Z1 */
+        legacyfs_device_io_t devs3[3] = {
+            { mem_read_cb, &disks[0], disks[0].size },
+            { mem_read_cb, &disks[1], disks[1].size },
+            { mem_read_cb, &disks[2], disks[2].size }
+        };
+        legacyfs_t *fs = NULL;
+        assert(legacyfs_open_multi_io(devs3, 3U, LEGACYFS_KIND_ZFS, &fs) == 0);
+        uint64_t ino = 0;
+        char buf[128];
+        size_t got = 0;
+        assert(legacyfs_lookup_path(fs, "/raidz1.txt", &ino) == 0);
+        assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+        assert(got == strlen(msg) && memcmp(buf, msg, got) == 0);
+        legacyfs_close(fs);
+
+        /* Degraded RAID-Z1: disk 1 is missing (only disks 0 and 2 provided!) */
+        legacyfs_device_io_t devs_deg[2] = {
+            { mem_read_cb, &disks[0], disks[0].size },
+            { mem_read_cb, &disks[2], disks[2].size }
+        };
+        fs = NULL;
+        assert(legacyfs_open_multi_io(devs_deg, 2U, LEGACYFS_KIND_ZFS, &fs) == 0);
+        assert(legacyfs_lookup_path(fs, "/raidz1.txt", &ino) == 0);
+        assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+        assert(got == strlen(msg) && memcmp(buf, msg, got) == 0);
+        legacyfs_close(fs);
+
+        /* Silent corruption on disk 2 data region: Fletcher-4 fails and triggers P-parity reconstruction! */
+        memset(disks[2].data + data_base, 0xEE, 64U * 1024U);
+        fs = NULL;
+        assert(legacyfs_open_multi_io(devs3, 3U, LEGACYFS_KIND_ZFS, &fs) == 0);
+        assert(legacyfs_lookup_path(fs, "/raidz1.txt", &ino) == 0);
+        assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+        assert(got == strlen(msg) && memcmp(buf, msg, got) == 0);
+        legacyfs_close(fs);
+
+        /* --- 18c: 4-disk RAID-Z2 (nparity = 2) — healthy and degraded --- */
+        mem_img_t z2disks[4];
+        uint8_t *z2ptrs[4];
+        uint64_t z2guids[4] = { 0xC200ULL, 0xC201ULL, 0xC202ULL, 0xC203ULL };
+        for (int i = 0; i < 4; i++) {
+            z2disks[i].data = (uint8_t *)calloc(1, dsz);
+            z2disks[i].size = dsz;
+            assert(z2disks[i].data != NULL);
+            z2ptrs[i] = z2disks[i].data;
+            zfs_write_label_nvlist(z2disks[i].data, "rz2pool", 0xCCCC3333ULL, z2guids[i], 0xF200ULL,
+                                   "raidz", 0ULL, 9ULL, 2ULL, z2guids, 4U);
+        }
+        for (size_t bi = 0; bi < 8U; bi++) {
+            zfs_raidz_write_block(z2ptrs, 4U, 2U, 9U, bi * 0x4000ULL, blks + bi * 4096U, 4096U);
+        }
+        for (int i = 0; i < 4; i++) {
+            uint8_t *ub = z2disks[i].data + 131072U;
+            put_le64(ub + 0U, 0x00bab10cULL);
+            put_le64(ub + 8U, 5000ULL);
+            put_le64(ub + 16U, 11ULL);
+            memcpy(ub + 40U, rootbp, 128U);
+        }
+
+        legacyfs_device_io_t z2all[4] = {
+            { mem_read_cb, &z2disks[0], z2disks[0].size },
+            { mem_read_cb, &z2disks[1], z2disks[1].size },
+            { mem_read_cb, &z2disks[2], z2disks[2].size },
+            { mem_read_cb, &z2disks[3], z2disks[3].size }
+        };
+        fs = NULL;
+        assert(legacyfs_open_multi_io(z2all, 4U, LEGACYFS_KIND_ZFS, &fs) == 0);
+        assert(legacyfs_lookup_path(fs, "/raidz1.txt", &ino) == 0);
+        assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+        assert(got == strlen(msg) && memcmp(buf, msg, got) == 0);
+        legacyfs_close(fs);
+
+        /* Degraded RAID-Z2: omit disk 2 */
+        legacyfs_device_io_t z2deg[3] = {
+            { mem_read_cb, &z2disks[0], z2disks[0].size },
+            { mem_read_cb, &z2disks[1], z2disks[1].size },
+            { mem_read_cb, &z2disks[3], z2disks[3].size }
+        };
+        fs = NULL;
+        assert(legacyfs_open_multi_io(z2deg, 3U, LEGACYFS_KIND_ZFS, &fs) == 0);
+        assert(legacyfs_lookup_path(fs, "/raidz1.txt", &ino) == 0);
+        assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+        assert(got == strlen(msg) && memcmp(buf, msg, got) == 0);
+        legacyfs_close(fs);
+
+        #undef RZ_DN
+        free(blks);
+        for (int i = 0; i < 3; i++) free(disks[i].data);
+        for (int i = 0; i < 4; i++) free(z2disks[i].data);
+    }
+}
+
 int main(void) {
     printf("[legacyfs] Testing ReiserFS v3.6 (S+tree, tail-packed + indirect + symlink)...\n");
     test_reiserfs_v36();
@@ -1737,6 +2512,10 @@ int main(void) {
     test_f2fs();
     printf("[legacyfs] Testing OpenZFS (vdev XDR + uberblock + Fletcher-4 + LZ4 + MOS/ZPL/SA)...\n");
     test_zfs();
+    printf("[legacyfs] Testing Bcachefs (clean roots, multi-level btree, inode_v2/v3, inline + LZ4 extent)...\n");
+    test_bcachefs();
+    printf("[legacyfs] Testing multi-vdev OpenZFS (2-disk stripe, 3-disk RAID-Z1 degraded/corrupt, 4-disk RAID-Z2)...\n");
+    test_zfs_multivdev();
     printf("[legacyfs] Testing all remaining filesystem and container probes...\n");
     test_tier2_probes_and_fuzz_bounds();
     printf("[legacyfs] All 37 filesystem and container tests passed.\n");
