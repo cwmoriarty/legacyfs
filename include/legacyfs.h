@@ -8,10 +8,16 @@
 extern "C" {
 #endif
 
-#define LEGACYFS_VERSION "0.4.0"
+#define LEGACYFS_VERSION "0.5.0"
 
 /* Read callback: returns 0 on full read of `length` bytes at `offset`, or positive errno on error. */
 typedef int (*legacyfs_read_fn)(void *io_ctx, uint64_t offset, size_t length, void *buffer);
+
+typedef struct {
+    legacyfs_read_fn read_fn;
+    void *io_ctx;
+    uint64_t size;
+} legacyfs_device_io_t;
 
 typedef enum {
     LEGACYFS_KIND_UNKNOWN = 0,
@@ -149,7 +155,19 @@ int legacyfs_open_io(
     legacyfs_kind_t forced_kind,
     legacyfs_t **out_fs
 );
+int legacyfs_open_multi_io(
+    const legacyfs_device_io_t *devices,
+    size_t device_count,
+    legacyfs_kind_t forced_kind,
+    legacyfs_t **out_fs
+);
 int legacyfs_open_path(const char *path, legacyfs_kind_t forced_kind, legacyfs_t **out_fs);
+int legacyfs_open_paths(
+    const char *const *paths,
+    size_t path_count,
+    legacyfs_kind_t forced_kind,
+    legacyfs_t **out_fs
+);
 void legacyfs_close(legacyfs_t *fs);
 
 legacyfs_kind_t legacyfs_get_kind(const legacyfs_t *fs);

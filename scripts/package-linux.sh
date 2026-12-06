@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.4.0}"
+VERSION="${1:-0.5.0}"
 VERSION="${VERSION//\//-}"
 VERSION_CLEAN="${VERSION#v}"
 VERSION_CLEAN="${VERSION_CLEAN//_/-}"
@@ -52,7 +52,7 @@ Description: Read-only archival filesystem library, CLI, and FUSE3 mount helpers
  Bounds-checked C11 library, CLI inspector across 37 formats, and FUSE3 user-space
  mount driver with /usr/sbin/mount.<fstype> helpers (mount.reiserfs, mount.sysv,
  mount.ufs, mount.jfs, mount.minix, mount.romfs, mount.cramfs, mount.f2fs,
- mount.zfs, mount.legacyfs).
+ mount.zfs, mount.bcachefs, mount.legacyfs).
 EOF
 
 if command -v dpkg-deb >/dev/null 2>&1; then
