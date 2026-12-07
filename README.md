@@ -9,6 +9,12 @@ Safely inspect, mount, and copy files from 16 Linux, BSD, Unix, and archival fil
 brew install cwmoriarty/tap/legacyfs
 ```
 
+> [!NOTE]
+> If Homebrew says `Refusing to load formula ... from untrusted tap`, trust the tap once, then install again:
+> ```bash
+> brew trust cwmoriarty/tap
+> ```
+
 ### Debian / Ubuntu (`.deb`)
 Download `legacyfs_0.5.0_amd64.deb` or `legacyfs_0.5.0_arm64.deb` from [Releases](https://github.com/cwmoriarty/legacyfs/releases/latest):
 ```bash
