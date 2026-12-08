@@ -130,6 +130,13 @@ void lfs_zfs_parse_vdev_nvlist(
     char *out_uuid,
     size_t uuid_sz
 );
+int lfs_zstd_decompress(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *dst,
+    size_t dst_cap,
+    size_t *out_len
+);
 
 /* Driver vtables */
 extern const legacyfs_ops_t lfs_reiserfs_ops;

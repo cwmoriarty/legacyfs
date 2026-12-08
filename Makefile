@@ -50,6 +50,7 @@ endif
 LIB_SRCS := \
 	src/core.c \
 	src/probe.c \
+	src/zstd_dec.c \
 	src/fs_reiserfs.c \
 	src/fs_minix_sysv.c \
 	src/fs_cramfs_romfs.c \
