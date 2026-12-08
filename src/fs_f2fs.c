@@ -37,6 +37,14 @@
 #define F2FS_NIDS_PER_BLOCK          1018U
 #define F2FS_NAT_ENTRY_PER_BLOCK     455U
 #define F2FS_NR_DENTRY_IN_BLOCK      214U
+#define F2FS_META_CACHE_SLOTS        4U
+
+typedef struct {
+    int valid;
+    uint32_t blkaddr;
+    uint64_t lru_tick;
+    uint8_t data[F2FS_BLKSIZE];
+} f2fs_meta_cache_entry_t;
 
 typedef struct {
     uint32_t nid;
@@ -58,6 +66,8 @@ typedef struct {
     uint32_t nat_bitmap_len;
     f2fs_nat_jentry_t nat_journal[64];
     uint32_t nat_journal_count;
+    f2fs_meta_cache_entry_t meta_cache[F2FS_META_CACHE_SLOTS];
+    uint64_t meta_cache_tick;
 } f2fs_priv_t;
 
 typedef struct {
@@ -92,6 +102,45 @@ static int f2fs_read_blk(const legacyfs_t *fs, uint32_t blkaddr, void *buf) {
         return -EIO;
     }
     return lfs_read_bytes(fs, (uint64_t)blkaddr * F2FS_BLKSIZE, F2FS_BLKSIZE, buf);
+}
+
+static int f2fs_read_meta_blk(const legacyfs_t *fs, uint32_t blkaddr, const uint8_t **out_data) {
+    f2fs_priv_t *p = (f2fs_priv_t *)fs->priv;
+    if (blkaddr == 0 || blkaddr == 0xFFFFFFFFU || (uint64_t)blkaddr >= p->block_count) {
+        return -EIO;
+    }
+    for (size_t i = 0; i < F2FS_META_CACHE_SLOTS; i++) {
+        f2fs_meta_cache_entry_t *e = &p->meta_cache[i];
+        if (e->valid && e->blkaddr == blkaddr) {
+            e->lru_tick = ++p->meta_cache_tick;
+            *out_data = e->data;
+            return 0;
+        }
+    }
+    size_t victim = 0;
+    uint64_t best_tick = UINT64_MAX;
+    for (size_t i = 0; i < F2FS_META_CACHE_SLOTS; i++) {
+        f2fs_meta_cache_entry_t *e = &p->meta_cache[i];
+        if (!e->valid) {
+            victim = i;
+            break;
+        }
+        if (e->lru_tick < best_tick) {
+            best_tick = e->lru_tick;
+            victim = i;
+        }
+    }
+    f2fs_meta_cache_entry_t *slot = &p->meta_cache[victim];
+    int rc = lfs_read_bytes(fs, (uint64_t)blkaddr * F2FS_BLKSIZE, F2FS_BLKSIZE, slot->data);
+    if (rc != 0) {
+        slot->valid = 0;
+        return rc;
+    }
+    slot->valid = 1;
+    slot->blkaddr = blkaddr;
+    slot->lru_tick = ++p->meta_cache_tick;
+    *out_data = slot->data;
+    return 0;
 }
 
 static int f2fs_probe_checkpoint(
@@ -283,12 +332,13 @@ static int f2fs_lookup_nid_blk(const legacyfs_t *fs, uint32_t nid, uint32_t *out
     if (f2fs_test_bit_msb(block_off, p->nat_bitmap, p->nat_bitmap_len)) {
         nat_blk += p->blocks_per_seg;
     }
-    if (nat_blk >= p->block_count) return -ENOENT;
+    if (nat_blk >= p->block_count || nat_blk > UINT32_MAX) return -ENOENT;
 
-    uint8_t ent[9];
-    int rc = lfs_read_bytes(fs, nat_blk * F2FS_BLKSIZE + (uint64_t)entry_off * 9ULL, sizeof(ent), ent);
+    const uint8_t *nat_page = NULL;
+    int rc = f2fs_read_meta_blk(fs, (uint32_t)nat_blk, &nat_page);
     if (rc != 0) return rc;
 
+    const uint8_t *ent = nat_page + (size_t)entry_off * 9U;
     uint32_t blkaddr = lfs_le32(ent + 5);
     if (blkaddr == 0 || blkaddr == 0xFFFFFFFFU || (uint64_t)blkaddr >= p->block_count) return -ENOENT;
     *out_blkaddr = blkaddr;
@@ -302,8 +352,10 @@ static int f2fs_load_inode(const legacyfs_t *fs, uint64_t ino, f2fs_inode_info_t
     if (rc != 0) return rc;
 
     memset(out, 0, sizeof(*out));
-    rc = f2fs_read_blk(fs, blkaddr, out->raw);
+    const uint8_t *node_page = NULL;
+    rc = f2fs_read_meta_blk(fs, blkaddr, &node_page);
     if (rc != 0) return rc;
+    memcpy(out->raw, node_page, F2FS_BLKSIZE);
 
     uint32_t foot_nid = lfs_le32(out->raw + 4072U);
     uint32_t foot_ino = lfs_le32(out->raw + 4076U);
@@ -372,10 +424,10 @@ static int f2fs_read_dnode_slot(const legacyfs_t *fs, uint32_t nid, uint32_t slo
         return 0;
     }
     if (rc != 0) return rc;
-    uint8_t raw[4];
-    rc = lfs_read_bytes(fs, (uint64_t)nblk * F2FS_BLKSIZE + (uint64_t)slot * 4ULL, 4, raw);
+    const uint8_t *node_page = NULL;
+    rc = f2fs_read_meta_blk(fs, nblk, &node_page);
     if (rc != 0) return rc;
-    *out_val = lfs_le32(raw);
+    *out_val = lfs_le32(node_page + (size_t)slot * 4U);
     return 0;
 }
 

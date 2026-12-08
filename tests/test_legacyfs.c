@@ -1007,7 +1007,143 @@ static void test_btrfs(void) {
     free(img.data);
 }
 
-/* 13. Synthetic UDF test (2048B blocks, AVDP/PD/LVD/FSD/FE/FID + CS0 UTF-16BE + PathComponent symlink) */
+static void test_btrfs_backup_root_recovery(void) {
+    const size_t sz = 256 * 1024;
+    mem_img_t img = { (uint8_t *)calloc(1, sz), sz };
+    const uint32_t nodesz = 4096;
+    const uint8_t fsid[16] = {
+        0xB7, 0xF5, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+        0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E
+    };
+
+    /* Superblock at 65536: map logical 0x100000..+128K -> physical 131072 */
+    uint8_t *sb = img.data + 65536;
+    memcpy(sb + 32, fsid, 16);
+    memcpy(sb + 64, "_BHRfS_M", 8);
+    put_le64(sb + 80, 0x100000ULL);
+    put_le64(sb + 112, sz);
+    put_le64(sb + 120, 65536);
+    put_le64(sb + 128, 256ULL);
+    put_le32(sb + 144, 4096);
+    put_le32(sb + 148, nodesz);
+    strcpy((char *)sb + 299, "BTRFS_RECOVER");
+
+    put_le32(sb + 160, 97U);
+    btrfs_put_key(sb + 811, 256ULL, 228U, 0x100000ULL);
+    uint8_t *ch = sb + 811 + 17;
+    put_le64(ch + 0, 131072ULL);
+    put_le16(ch + 44, 1U);
+    put_le64(ch + 48 + 0, 1ULL);
+    put_le64(ch + 48 + 8, 131072ULL);
+
+    /* Primary ROOT_TREE at 131072 is intentionally ZEROED (damaged) */
+
+    /* Candidate A (gen 10, older valid FS_TREE at logical 0x103000 -> phys 143360) with /old.txt */
+    {
+        uint8_t *ft = img.data + 143360;
+        memcpy(ft + 32, fsid, 16);
+        put_le64(ft + 48, 0x103000ULL);
+        put_le64(ft + 80, 10ULL);  /* generation 10 */
+        put_le64(ft + 88, 5ULL);   /* owner = BTRFS_FS_TREE_OBJECTID */
+        put_le32(ft + 96, 4U);
+        ft[100] = 0;
+        uint32_t cur = nodesz - 101U;
+        uint8_t ino_buf[160];
+        const char *old_msg = "old-generation";
+
+        #define BTRFS_REC_ITEM(idx, oid, ktype, koff, ptr, len) do { \
+            cur -= (uint32_t)(len); \
+            memcpy(ft + 101U + cur, (ptr), (len)); \
+            uint8_t *itp = ft + 101U + (size_t)(idx) * 25U; \
+            btrfs_put_key(itp, (oid), (ktype), (koff)); \
+            put_le32(itp + 17, cur); \
+            put_le32(itp + 21, (uint32_t)(len)); \
+        } while (0)
+
+        btrfs_put_inode(ino_buf, S_IFDIR | 0755, 64);
+        BTRFS_REC_ITEM(0, 256ULL, 1U, 0ULL, ino_buf, 160U);
+
+        uint8_t de[37]; memset(de, 0, sizeof(de));
+        btrfs_put_key(de, 257ULL, 1U, 0ULL);
+        put_le16(de + 27, 7); de[29] = 1; memcpy(de + 30, "old.txt", 7);
+        BTRFS_REC_ITEM(1, 256ULL, 96U, 2ULL, de, sizeof(de));
+
+        btrfs_put_inode(ino_buf, S_IFREG | 0644, strlen(old_msg));
+        BTRFS_REC_ITEM(2, 257ULL, 1U, 0ULL, ino_buf, 160U);
+
+        uint8_t ext[21 + 14]; memset(ext, 0, sizeof(ext));
+        put_le64(ext + 8, strlen(old_msg));
+        memcpy(ext + 21, old_msg, strlen(old_msg));
+        BTRFS_REC_ITEM(3, 257ULL, 108U, 0ULL, ext, sizeof(ext));
+        #undef BTRFS_REC_ITEM
+    }
+
+    /* Candidate B (gen 42, newer intact FS_TREE at logical 0x101000 -> phys 135168) with /recovered.txt */
+    const char *rec_msg = "Btrfs generation-42 backup root recovered!";
+    {
+        uint8_t *ft = img.data + 135168;
+        memcpy(ft + 32, fsid, 16);
+        put_le64(ft + 48, 0x101000ULL);
+        put_le64(ft + 80, 42ULL);  /* generation 42 */
+        put_le64(ft + 88, 5ULL);   /* owner = BTRFS_FS_TREE_OBJECTID */
+        put_le32(ft + 96, 4U);
+        ft[100] = 0;
+        uint32_t cur = nodesz - 101U;
+        uint8_t ino_buf[160];
+
+        #define BTRFS_REC_ITEM(idx, oid, ktype, koff, ptr, len) do { \
+            cur -= (uint32_t)(len); \
+            memcpy(ft + 101U + cur, (ptr), (len)); \
+            uint8_t *itp = ft + 101U + (size_t)(idx) * 25U; \
+            btrfs_put_key(itp, (oid), (ktype), (koff)); \
+            put_le32(itp + 17, cur); \
+            put_le32(itp + 21, (uint32_t)(len)); \
+        } while (0)
+
+        btrfs_put_inode(ino_buf, S_IFDIR | 0755, 64);
+        BTRFS_REC_ITEM(0, 256ULL, 1U, 0ULL, ino_buf, 160U);
+
+        uint8_t de[43]; memset(de, 0, sizeof(de));
+        btrfs_put_key(de, 257ULL, 1U, 0ULL);
+        put_le16(de + 27, 13); de[29] = 1; memcpy(de + 30, "recovered.txt", 13);
+        BTRFS_REC_ITEM(1, 256ULL, 96U, 2ULL, de, sizeof(de));
+
+        btrfs_put_inode(ino_buf, S_IFREG | 0644, strlen(rec_msg));
+        BTRFS_REC_ITEM(2, 257ULL, 1U, 0ULL, ino_buf, 160U);
+
+        uint8_t ext[21 + 64]; memset(ext, 0, sizeof(ext));
+        put_le64(ext + 8, strlen(rec_msg));
+        memcpy(ext + 21, rec_msg, strlen(rec_msg));
+        BTRFS_REC_ITEM(3, 257ULL, 108U, 0ULL, ext, 21U + strlen(rec_msg));
+        #undef BTRFS_REC_ITEM
+    }
+
+    /* Candidate C (gen 99, CORRUPT nritems at logical 0x104000 -> phys 147456): must be skipped */
+    {
+        uint8_t *ft = img.data + 147456;
+        memcpy(ft + 32, fsid, 16);
+        put_le64(ft + 48, 0x104000ULL);
+        put_le64(ft + 80, 99ULL);  /* higher generation, but corrupt */
+        put_le64(ft + 88, 5ULL);
+        put_le32(ft + 96, 5000U);  /* exceeds max items per 4K node */
+        ft[100] = 0;
+    }
+
+    legacyfs_t *fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BTRFS, &fs) == 0);
+    uint64_t ino = 0;
+    assert(legacyfs_lookup_path(fs, "/recovered.txt", &ino) == 0);
+    assert(legacyfs_lookup_path(fs, "/old.txt", &ino) == -ENOENT);
+
+    assert(legacyfs_lookup_path(fs, "/recovered.txt", &ino) == 0);
+    char rbuf[128];
+    size_t got = 0;
+    assert(legacyfs_read(fs, ino, 0, sizeof(rbuf), rbuf, &got) == 0);
+    assert(got == strlen(rec_msg) && memcmp(rbuf, rec_msg, got) == 0);
+
+    legacyfs_close(fs);
+    free(img.data);
+}
 static void test_udf(void) {
     const uint32_t bsize = 2048U;
     const size_t sz = 300U * bsize;
@@ -2024,7 +2160,260 @@ static void test_bcachefs(void) {
     free(img.data);
 }
 
-/* 18. Multi-vdev OpenZFS tests (2-disk stripe, 3-disk RAID-Z1 healthy + degraded + corrupt, 4-disk RAID-Z2) */
+/* Helper to write a packed bkey (format=0) with MSB-downward field packing (matching Linux Bcachefs) */
+static size_t bch_write_packed_bkey(
+    uint8_t *dst,
+    uint8_t key_u64s,
+    const uint8_t bits_per_field[6],
+    const uint64_t field_offset[6],
+    uint8_t type,
+    const uint64_t field_vals[6],
+    const void *val,
+    size_t val_len
+) {
+    size_t hdr_bytes = (size_t)key_u64s * 8U;
+    size_t val_padded = (val_len + 7U) & ~7U;
+    size_t total = hdr_bytes + val_padded;
+    memset(dst, 0, total);
+    dst[0] = (uint8_t)(total / 8U);
+    dst[1] = 0U; /* BCH_KEY_FORMAT_LOCAL_BTREE */
+    dst[2] = type;
+
+    size_t sum_bits = 0;
+    for (int f = 0; f < 6; f++) sum_bits += bits_per_field[f];
+    size_t bit_pos = hdr_bytes * 8U - sum_bits;
+    for (int f = 5; f >= 0; f--) {
+        uint8_t bits = bits_per_field[f];
+        if (bits > 0U) {
+            uint64_t delta = field_vals[f] - field_offset[f];
+            for (uint8_t b = 0; b < bits; b++) {
+                if ((delta >> b) & 1ULL) {
+                    size_t bp = bit_pos + b;
+                    dst[bp >> 3] |= (uint8_t)(1U << (bp & 7U));
+                }
+            }
+            bit_pos += bits;
+        }
+    }
+    if (val && val_len > 0) memcpy(dst + hdr_bytes, val, val_len);
+    return total;
+}
+
+static void test_bcachefs_spec_fixes(void) {
+    /* Tests:
+     * 1. MSB-downward packed bkey decoding (key_u64s = 2, padding above bit 24)
+     * 2. Multi-bset whiteout shadowing (bset 1 whiteout hides bset 0 dirent)
+     * 3. crc64 (9-bit fields + slice_off) and crc128 (13-bit fields + slice_off)
+     * 4. End-keyed internal btree pruning for extents (cmin.offset > max_pos.offset)
+     * 5. Missing device pointer refusal (dev >= ndevs fails with -EIO instead of reading dev 0)
+     */
+    const size_t sz = 128U * 1024U;
+    mem_img_t img = { (uint8_t *)calloc(1, sz), sz };
+    assert(img.data != NULL);
+
+    static const uint8_t bch_magic[16] = {
+        0xc6, 0x85, 0x73, 0xf6, 0x66, 0xce, 0x90, 0xa9,
+        0xd9, 0x6a, 0x60, 0xcf, 0x80, 0x3d, 0xf7, 0xef
+    };
+    /* block_size = 4096 (8 sec), btree_node_size = 8192 (16 sec) so nodes hold 2 bsets */
+    uint8_t *sb = img.data + 4096U;
+    put_le16(sb + 16U, 0x0100U);
+    memcpy(sb + 24U, bch_magic, 16U);
+    put_le16(sb + 120U, 8U);             /* block_size = 4096 */
+    sb[122] = 0U;
+    sb[123] = 1U;
+    put_le64(sb + 144U, (16ULL << 12));  /* btree_node_size = 8192 */
+
+    uint8_t *vf = sb + 752U;
+    size_t clean_start = 0;
+    put_le32(vf + clean_start + 4U, 11U);
+    put_le64(vf + clean_start + 16U, 1ULL);
+    size_t cpos = clean_start + 24U;
+
+    /* Root 0: extents (level 1 internal node at 0x8000 -> leaf at 0xA000) */
+    uint8_t ptr_v2[40];
+    memset(ptr_v2, 0, sizeof(ptr_v2));
+    put_le64(ptr_v2 + 32U, bch_make_ptr(0x8000ULL, 0U));
+    size_t rk = bch_write_bkey_i(vf + cpos + 8U, 18U, UINT64_MAX, UINT64_MAX, 0U, ptr_v2, sizeof(ptr_v2));
+    put_le16(vf + cpos + 0U, (uint16_t)(rk / 8U));
+    vf[cpos + 2U] = 0U; vf[cpos + 3U] = 1U; vf[cpos + 4U] = 1U;
+    cpos += 8U + rk;
+
+    /* Root 1: inodes (level 0 leaf at 0x4000) */
+    memset(ptr_v2, 0, sizeof(ptr_v2));
+    put_le64(ptr_v2 + 32U, bch_make_ptr(0x4000ULL, 0U));
+    rk = bch_write_bkey_i(vf + cpos + 8U, 18U, 0ULL, UINT64_MAX, 0U, ptr_v2, sizeof(ptr_v2));
+    put_le16(vf + cpos + 0U, (uint16_t)(rk / 8U));
+    vf[cpos + 2U] = 1U; vf[cpos + 3U] = 0U; vf[cpos + 4U] = 1U;
+    cpos += 8U + rk;
+
+    /* Root 2: dirents (level 0 leaf at 0x6000) */
+    memset(ptr_v2, 0, sizeof(ptr_v2));
+    put_le64(ptr_v2 + 32U, bch_make_ptr(0x6000ULL, 0U));
+    rk = bch_write_bkey_i(vf + cpos + 8U, 18U, UINT64_MAX, UINT64_MAX, 0U, ptr_v2, sizeof(ptr_v2));
+    put_le16(vf + cpos + 0U, (uint16_t)(rk / 8U));
+    vf[cpos + 2U] = 2U; vf[cpos + 3U] = 0U; vf[cpos + 4U] = 1U;
+    cpos += 8U + rk;
+
+    put_le32(vf + clean_start + 0U, (uint32_t)((cpos - clean_start) / 8U));
+    put_le32(sb + 124U, (uint32_t)(cpos / 8U));
+
+    /* Payloads at 0x10000 (crc64), 0x12000 (crc128) with 512B leading slice padding */
+    const char *crc64_msg  = "CRC64 sliced payload!";
+    const char *crc128_msg = "CRC128 sliced payload!";
+    memcpy(img.data + 0x10000U + 512U, crc64_msg, strlen(crc64_msg));
+    memcpy(img.data + 0x12000U + 512U, crc128_msg, strlen(crc128_msg));
+
+    /* Inodes leaf at 0x4000: 4096 (dir), 4101 (crc64.txt), 4102 (crc128.txt), 4103 (missingdev.txt), 4104 (ghost.txt) */
+    uint8_t *ino_leaf = img.data + 0x4000U;
+    put_le64(ino_leaf + 136U, 21ULL);
+    size_t ipos = 0;
+    {
+        uint8_t v3[96];
+        memset(v3, 0, sizeof(v3));
+        put_le16(v3 + 48U, (uint16_t)(S_IFDIR | 0755U));
+        size_t vp = 50U;
+        for (int t = 0; t < 4; t++) vp += bch_varint_encode(v3 + vp, 1700000000ULL);
+        vp += bch_varint_encode(v3 + vp, 1000ULL);
+        vp += bch_varint_encode(v3 + vp, 1000ULL);
+        vp += bch_varint_encode(v3 + vp, 0ULL);
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4096ULL, 0U, v3, vp);
+
+        put_le16(v3 + 48U, (uint16_t)(S_IFREG | 0644U));
+        put_le64(v3 + 32U, strlen(crc64_msg));
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4101ULL, 0U, v3, vp);
+
+        put_le64(v3 + 32U, strlen(crc128_msg));
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4102ULL, 0U, v3, vp);
+
+        put_le64(v3 + 32U, 64ULL);
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4103ULL, 0U, v3, vp);
+        ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4104ULL, 0U, v3, vp);
+    }
+    put_le16(ino_leaf + 136U + 22U, (uint16_t)(ipos / 8U));
+
+    /* Dirents leaf at 0x6000: configure bkey_format (key_u64s=2, 16b inode + 16b offset packed at MSB) */
+    uint8_t *dir_leaf = img.data + 0x6000U;
+    const uint8_t dfmt_bits[6] = { 16U, 16U, 0U, 0U, 0U, 0U };
+    const uint64_t dfmt_off[6] = { 4096ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    dir_leaf[80] = 2U; /* key_u64s = 2 (16 bytes = 128 bits; 32 bits packed at bits 96..127) */
+    dir_leaf[81] = 6U;
+    for (int i = 0; i < 6; i++) {
+        dir_leaf[82 + i] = dfmt_bits[i];
+        put_le64(dir_leaf + 88U + (size_t)i * 8U, dfmt_off[i]);
+    }
+    put_le64(dir_leaf + 136U, 22ULL); /* bset 0 seq */
+    size_t dpos = 0;
+    {
+        uint8_t de[64];
+        /* Packed bkey for crc64.txt at (4096, 1, 0) */
+        memset(de, 0, sizeof(de));
+        put_le64(de, 4101ULL); de[8] = 8U; memcpy(de + 9U, "crc64.txt", 9U);
+        uint64_t fvals[6] = { 4096ULL, 1ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+        dpos += bch_write_packed_bkey(dir_leaf + 160U + dpos, 2U, dfmt_bits, dfmt_off, 10U, fvals, de, 18U);
+
+        /* Unpacked bkey for crc128.txt at (4096, 2, 0) */
+        memset(de, 0, sizeof(de));
+        put_le64(de, 4102ULL); de[8] = 8U; memcpy(de + 9U, "crc128.txt", 10U);
+        dpos += bch_write_bkey_i(dir_leaf + 160U + dpos, 10U, 4096ULL, 2ULL, 0U, de, 19U);
+
+        /* Unpacked bkey for missingdev.txt at (4096, 3, 0) */
+        memset(de, 0, sizeof(de));
+        put_le64(de, 4103ULL); de[8] = 8U; memcpy(de + 9U, "missingdev.txt", 14U);
+        dpos += bch_write_bkey_i(dir_leaf + 160U + dpos, 10U, 4096ULL, 3ULL, 0U, de, 23U);
+
+        /* Unpacked bkey for ghost.txt at (4096, 4, 0) — will be shadowed by bset 1 whiteout! */
+        memset(de, 0, sizeof(de));
+        put_le64(de, 4104ULL); de[8] = 8U; memcpy(de + 9U, "ghost.txt", 9U);
+        dpos += bch_write_bkey_i(dir_leaf + 160U + dpos, 10U, 4096ULL, 4ULL, 0U, de, 18U);
+    }
+    put_le16(dir_leaf + 136U + 22U, (uint16_t)(dpos / 8U));
+
+    /* Bset 1 at next block_size boundary (offset 4096 + 16B csum = 4112) with same seq=22 */
+    uint8_t *bset1 = dir_leaf + 4096U + 16U;
+    put_le64(bset1 + 0U, 22ULL); /* matching node_seq */
+    size_t dpos1 = bch_write_bkey_i(bset1 + 24U, 1U /* BCH_KEY_TYPE_whiteout */, 4096ULL, 4ULL, 0U, NULL, 0U);
+    put_le16(bset1 + 22U, (uint16_t)(dpos1 / 8U));
+
+    /* Extents internal root (level 1) at 0x8000 -> leaf at 0xA000
+     * Set cmin = (inode=4101, offset=16) so reading [0, 1) has max_pos.offset (1) < cmin.offset (16)! */
+    uint8_t *ext_root = img.data + 0x8000U;
+    put_le64(ext_root + 136U, 23ULL);
+    uint8_t ext_cptr[40];
+    memset(ext_cptr, 0, sizeof(ext_cptr));
+    put_le64(ext_cptr + 16U, 16ULL);   /* min_key.offset = 16 sectors */
+    put_le64(ext_cptr + 24U, 4101ULL); /* min_key.inode = 4101 */
+    put_le64(ext_cptr + 32U, bch_make_ptr(0xA000ULL, 0U));
+    size_t er_len = bch_write_bkey_i(ext_root + 160U, 18U, 4105ULL, 64ULL, 0U, ext_cptr, sizeof(ext_cptr));
+    put_le16(ext_root + 136U + 22U, (uint16_t)(er_len / 8U));
+
+    /* Extents leaf at 0xA000 */
+    uint8_t *ext_leaf = img.data + 0xA000U;
+    put_le64(ext_leaf + 136U, 24ULL);
+    size_t epos = 0;
+
+    /* 4101 (crc64.txt): extent covering [0, 16) sectors with crc64 (comp=0, comp_sz=2 sec, uncomp_sz=2 sec, offset=1 sec) */
+    {
+        uint8_t ev[24];
+        memset(ev, 0, sizeof(ev));
+        /* tag=2 (bit 2), comp_type=0 (shift 10), comp_size=1 (+1=2 sec, shift 17),
+         * uncomp_size=1 (+1=2 sec, shift 26), slice_off=1 (shift 35) */
+        uint64_t crc64_w0 = (1ULL << 2) | (1ULL << 17) | (1ULL << 26) | (1ULL << 35);
+        put_le64(ev + 0U, crc64_w0);
+        put_le64(ev + 8U, 0ULL);
+        put_le64(ev + 16U, bch_make_ptr(0x10000ULL, 0U));
+        epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4101ULL, 16ULL, 16U, ev, sizeof(ev));
+    }
+
+    /* 4102 (crc128.txt): extent covering [0, 8) sectors with crc128 (comp=0, comp_sz=2 sec, uncomp_sz=2 sec, offset=1 sec, live=1 sec) */
+    {
+        uint8_t ev[40];
+        memset(ev, 0, sizeof(ev));
+        /* tag=3 (bit 3), comp_size=1 (+1=2 sec, shift 11), uncomp_size=1 (+1=2 sec, shift 24),
+         * slice_off=1 (shift 37), live_size=0 (+1=1 sec, shift 50) */
+        uint64_t crc128_w0 = (1ULL << 3) | (1ULL << 11) | (1ULL << 24) | (1ULL << 37);
+        uint64_t crc128_w1 = 0ULL; /* comp_type = 0 at shift 13 */
+        put_le64(ev + 0U, crc128_w0);
+        put_le64(ev + 8U, crc128_w1);
+        put_le64(ev + 32U, bch_make_ptr(0x12000ULL, 0U));
+        epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4102ULL, 8ULL, 8U, ev, sizeof(ev));
+    }
+
+    /* 4103 (missingdev.txt): pointer to dev=3 (missing on 1-device image) */
+    {
+        uint8_t ev[8];
+        put_le64(ev + 0U, bch_make_ptr(0x10000ULL, 3U));
+        epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4103ULL, 1ULL, 1U, ev, sizeof(ev));
+    }
+    put_le16(ext_leaf + 136U + 22U, (uint16_t)(epos / 8U));
+
+    legacyfs_t *fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BCACHEFS, &fs) == 0);
+
+    uint64_t ino = 0;
+    char rbuf[128];
+    size_t got = 0;
+
+    /* 1 & 3 & 4: packed bkey lookup + end-keyed extent pruning + crc64 slice_off */
+    assert(legacyfs_lookup_path(fs, "/crc64.txt", &ino) == 0 && ino == 4101ULL);
+    assert(legacyfs_read(fs, ino, 0, sizeof(rbuf), rbuf, &got) == 0);
+    assert(got == strlen(crc64_msg) && memcmp(rbuf, crc64_msg, got) == 0);
+
+    /* 3: crc128 slice_off */
+    assert(legacyfs_lookup_path(fs, "/crc128.txt", &ino) == 0 && ino == 4102ULL);
+    assert(legacyfs_read(fs, ino, 0, sizeof(rbuf), rbuf, &got) == 0);
+    assert(got == strlen(crc128_msg) && memcmp(rbuf, crc128_msg, got) == 0);
+
+    /* 2: whiteout in bset 1 must shadow ghost.txt in bset 0 */
+    assert(legacyfs_lookup_path(fs, "/ghost.txt", &ino) == -ENOENT);
+
+    /* 5: missing device pointer (dev=3 >= ndevs=1) must fail with -EIO */
+    assert(legacyfs_lookup_path(fs, "/missingdev.txt", &ino) == 0 && ino == 4103ULL);
+    assert(legacyfs_read(fs, ino, 0, 16, rbuf, &got) == -EIO);
+
+    legacyfs_close(fs);
+    free(img.data);
+}
 static size_t zfs_xdr_put_u64(uint8_t *p, const char *name, uint64_t val) {
     size_t nlen = strlen(name);
     size_t npad = (nlen + 3U) & ~3U;
@@ -2528,6 +2917,8 @@ int main(void) {
     test_xfs();
     printf("[legacyfs] Testing Btrfs (zlib + chunk map)...\n");
     test_btrfs();
+    printf("[legacyfs] Testing Btrfs backup root generation recovery...\n");
+    test_btrfs_backup_root_recovery();
     printf("[legacyfs] Testing UDF (CS0 UTF-16BE + PathComponent)...\n");
     test_udf();
     printf("[legacyfs] Testing extraction symlink/directory traversal hardening...\n");
@@ -2538,6 +2929,8 @@ int main(void) {
     test_zfs();
     printf("[legacyfs] Testing Bcachefs (clean roots, multi-level btree, inode_v2/v3, inline + LZ4 extent)...\n");
     test_bcachefs();
+    printf("[legacyfs] Testing Bcachefs spec fixes (packed bkeys, whiteouts, crc64/128, end-keyed pruning, missing dev)...\n");
+    test_bcachefs_spec_fixes();
     printf("[legacyfs] Testing multi-vdev OpenZFS (2-disk stripe, 3-disk RAID-Z1 degraded/corrupt, 4-disk RAID-Z2)...\n");
     test_zfs_multivdev();
     printf("[legacyfs] Testing all remaining filesystem and container probes...\n");

@@ -16,9 +16,9 @@ brew install cwmoriarty/tap/legacyfs
 > ```
 
 ### Debian / Ubuntu (`.deb`)
-Download `legacyfs_0.5.0_amd64.deb` or `legacyfs_0.5.0_arm64.deb` from [Releases](https://github.com/cwmoriarty/legacyfs/releases/latest):
+Download `legacyfs_0.5.1_amd64.deb` or `legacyfs_0.5.1_arm64.deb` from [Releases](https://github.com/cwmoriarty/legacyfs/releases/latest):
 ```bash
-sudo apt install ./legacyfs_0.5.0_amd64.deb
+sudo apt install ./legacyfs_0.5.1_amd64.deb
 ```
 Standard Linux `mount` helpers are installed in `/usr/sbin` (restoring user-space mounting for `ReiserFS` removed in Linux 6.13, `SysV` removed in Linux 6.15, `Bcachefs`, `F2FS`, and `OpenZFS`):
 ```bash
