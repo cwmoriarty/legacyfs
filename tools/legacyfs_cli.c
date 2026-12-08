@@ -236,26 +236,20 @@ static int is_safe_component(const char *name) {
     return 1;
 }
 
-/* Reject absolute symlinks, backslashes, control chars, or '..' paths escaping the extraction root. */
-static int is_safe_symlink_target(const char *target, int cur_depth) {
+/* Reject absolute symlinks, backslashes, control chars, or any '..' component (prevents symlink-chain escapes). */
+static int is_safe_symlink_target(const char *target) {
     if (!target || !target[0] || target[0] == '/') return 0;
     for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
         if (*p == '\\' || *p < 0x20U) return 0;
     }
-    int rel_depth = cur_depth;
     const char *p = target;
     while (*p) {
         while (*p == '/') p++;
         if (!*p) break;
         const char *slash = strchr(p, '/');
         size_t len = slash ? (size_t)(slash - p) : strlen(p);
-        if (len == 1 && p[0] == '.') {
-            /* current dir */
-        } else if (len == 2 && p[0] == '.' && p[1] == '.') {
-            rel_depth--;
-            if (rel_depth < 0) return 0;
-        } else {
-            rel_depth++;
+        if (len == 2 && p[0] == '.' && p[1] == '.') {
+            return 0;
         }
         if (!slash) break;
         p = slash + 1;
@@ -272,18 +266,106 @@ static int ensure_real_dir(const char *path) {
     return 0;
 }
 
+#define EXTRACT_MAX_DEPTH   32
+#define EXTRACT_MAX_DIRS    65536U
+#define EXTRACT_MAX_ENTRIES 500000U
+
+typedef struct {
+    uint64_t *inos;
+    uint8_t *used;
+    size_t cap;
+    size_t dir_count;
+    size_t entry_count;
+} extract_state_t;
+
+static int extract_state_init(extract_state_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->cap = 1024U;
+    st->inos = (uint64_t *)calloc(st->cap, sizeof(uint64_t));
+    st->used = (uint8_t *)calloc(st->cap, sizeof(uint8_t));
+    if (!st->inos || !st->used) {
+        free(st->inos);
+        free(st->used);
+        memset(st, 0, sizeof(*st));
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+static void extract_state_free(extract_state_t *st) {
+    free(st->inos);
+    free(st->used);
+    memset(st, 0, sizeof(*st));
+}
+
+static size_t extract_hash_ino(uint64_t ino, size_t cap) {
+    uint64_t h = ino ^ (ino >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (size_t)(h & (uint64_t)(cap - 1U));
+}
+
+/* Returns 1 if newly inserted, 0 if already visited, or negative errno on limit/OOM. */
+static int extract_state_mark_dir(extract_state_t *st, uint64_t ino) {
+    size_t mask = st->cap - 1U;
+    size_t idx = extract_hash_ino(ino, st->cap);
+    while (st->used[idx]) {
+        if (st->inos[idx] == ino) return 0;
+        idx = (idx + 1U) & mask;
+    }
+    if (st->dir_count >= EXTRACT_MAX_DIRS) return -ELOOP;
+    if ((st->dir_count + 1U) * 2U >= st->cap) {
+        size_t new_cap = st->cap * 2U;
+        uint64_t *new_inos = (uint64_t *)calloc(new_cap, sizeof(uint64_t));
+        uint8_t *new_used = (uint8_t *)calloc(new_cap, sizeof(uint8_t));
+        if (!new_inos || !new_used) {
+            free(new_inos);
+            free(new_used);
+            return -ENOMEM;
+        }
+        size_t new_mask = new_cap - 1U;
+        for (size_t i = 0; i < st->cap; i++) {
+            if (st->used[i]) {
+                size_t ni = extract_hash_ino(st->inos[i], new_cap);
+                while (new_used[ni]) ni = (ni + 1U) & new_mask;
+                new_inos[ni] = st->inos[i];
+                new_used[ni] = 1U;
+            }
+        }
+        free(st->inos);
+        free(st->used);
+        st->inos = new_inos;
+        st->used = new_used;
+        st->cap = new_cap;
+        mask = new_mask;
+        idx = extract_hash_ino(ino, st->cap);
+        while (st->used[idx]) idx = (idx + 1U) & mask;
+    }
+    st->inos[idx] = ino;
+    st->used[idx] = 1U;
+    st->dir_count++;
+    return 1;
+}
+
 typedef struct {
     legacyfs_t *fs;
     const char *dest_dir;
     int depth;
     int err;
+    extract_state_t *state;
 } extract_ctx_t;
 
-static int extract_dir(legacyfs_t *fs, uint64_t dir_ino, const char *dest_dir, int depth);
+static int extract_dir(legacyfs_t *fs, uint64_t dir_ino, const char *dest_dir, int depth, extract_state_t *state);
 
 static int extract_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_ftype_t ftype) {
     extract_ctx_t *ectx = (extract_ctx_t *)user_ctx;
     if (!is_safe_component(name)) return 0;
+
+    if (ectx->state->entry_count >= EXTRACT_MAX_ENTRIES) {
+        ectx->err = -EFBIG;
+        return 1;
+    }
+    ectx->state->entry_count++;
 
     char child_path[PATH_MAX];
     int n = snprintf(child_path, sizeof(child_path), "%s/%s", ectx->dest_dir, name);
@@ -300,7 +382,7 @@ static int extract_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_f
             ectx->err = drc;
             return 1;
         }
-        int rc = extract_dir(ectx->fs, ino, child_path, ectx->depth + 1);
+        int rc = extract_dir(ectx->fs, ino, child_path, ectx->depth + 1, ectx->state);
         if (rc != 0) {
             ectx->err = rc;
             return 1;
@@ -346,7 +428,7 @@ static int extract_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_f
         char link_target[PATH_MAX];
         size_t llen = 0;
         if (legacyfs_readlink(ectx->fs, ino, link_target, sizeof(link_target), &llen) == 0 &&
-            is_safe_symlink_target(link_target, ectx->depth)) {
+            is_safe_symlink_target(link_target)) {
             struct stat st;
             if (lstat(child_path, &st) == 0 && S_ISDIR(st.st_mode)) {
                 return 0;
@@ -360,11 +442,14 @@ static int extract_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_f
     return ectx->err != 0 ? 1 : 0;
 }
 
-static int extract_dir(legacyfs_t *fs, uint64_t dir_ino, const char *dest_dir, int depth) {
-    if (depth > 32) return -ELOOP;
+static int extract_dir(legacyfs_t *fs, uint64_t dir_ino, const char *dest_dir, int depth, extract_state_t *state) {
+    if (depth > EXTRACT_MAX_DEPTH) return -ELOOP;
+    int mark = extract_state_mark_dir(state, dir_ino);
+    if (mark < 0) return mark;
+    if (mark == 0) return 0; /* Already visited directory inode (prevents DAG/cycle DoS) */
     int drc = ensure_real_dir(dest_dir);
     if (drc != 0) return drc;
-    extract_ctx_t ectx = { fs, dest_dir, depth, 0 };
+    extract_ctx_t ectx = { fs, dest_dir, depth, 0, state };
     int rc = legacyfs_readdir(fs, dir_ino, extract_cb, &ectx);
     return ectx.err != 0 ? ectx.err : rc;
 }
@@ -376,7 +461,12 @@ static int cmd_extract(const char *target, const char *const *extra_devs, size_t
         fprintf(stderr, "open failed: %s\n", strerror(-rc));
         return 1;
     }
-    rc = extract_dir(fs, legacyfs_root_ino(fs), dest_dir, 0);
+    extract_state_t state;
+    rc = extract_state_init(&state);
+    if (rc == 0) {
+        rc = extract_dir(fs, legacyfs_root_ino(fs), dest_dir, 0, &state);
+        extract_state_free(&state);
+    }
     legacyfs_close(fs);
     if (rc != 0) {
         fprintf(stderr, "extract failed: %s\n", strerror(-rc));
@@ -401,7 +491,16 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "formats") == 0) {
-        int as_json = (argc >= 3 && strcmp(argv[2], "--json") == 0);
+        int as_json = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--json") == 0) {
+                as_json = 1;
+            } else {
+                fprintf(stderr, "Unknown option: %s\n", argv[i]);
+                usage();
+                return 1;
+            }
+        }
         return cmd_formats(as_json);
     }
 
@@ -414,10 +513,24 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) {
             as_json = 1;
-        } else if (strcmp(argv[i], "--extra-dev") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--extra-dev") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing argument for --extra-dev\n");
+                usage();
+                return 1;
+            }
             if (extra_count < 255U) extra_devs[extra_count++] = argv[++i];
             else i++;
-        } else if (argv[i][0] != '-') {
+        } else if (strcmp(argv[i], "--") == 0) {
+            for (i++; i < argc; i++) {
+                if (pos_count < 8U) pos_args[pos_count++] = argv[i];
+            }
+            break;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            usage();
+            return 1;
+        } else {
             if (pos_count < 8U) pos_args[pos_count++] = argv[i];
         }
     }

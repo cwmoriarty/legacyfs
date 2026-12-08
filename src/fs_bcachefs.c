@@ -299,11 +299,11 @@ static int bch_decompress_lz4_raw(const uint8_t *src, size_t src_len, uint8_t *d
             do {
                 if (ip >= iend) return -EIO;
                 s = *ip++;
-                if (lit_len > dst_len - s) return -EIO;
+                if ((size_t)s > dst_len || lit_len > dst_len - (size_t)s) return -EIO;
                 lit_len += s;
             } while (s == 255U);
         }
-        if (lit_len > (size_t)(iend - ip) || op + lit_len > dst_len) return -EIO;
+        if (lit_len > (size_t)(iend - ip) || lit_len > dst_len - op) return -EIO;
         memcpy(dst + op, ip, lit_len);
         ip += lit_len;
         op += lit_len;
@@ -320,11 +320,11 @@ static int bch_decompress_lz4_raw(const uint8_t *src, size_t src_len, uint8_t *d
             do {
                 if (ip >= iend) return -EIO;
                 s = *ip++;
-                if (match_len > dst_len - s) return -EIO;
+                if ((size_t)s > dst_len || match_len > dst_len - (size_t)s) return -EIO;
                 match_len += s;
             } while (s == 255U);
         }
-        if (op + match_len > dst_len) return -EIO;
+        if (match_len > dst_len - op) return -EIO;
         size_t mpos = op - (size_t)offset;
         for (size_t k = 0; k < match_len; k++) {
             dst[op++] = dst[mpos + k];

@@ -431,11 +431,11 @@ static int zfs_decompress_lz4(const uint8_t *src, size_t psize, uint8_t *dst, si
             do {
                 if (ip >= iend) return -EIO;
                 s = *ip++;
-                if (lit_len > lsize - s) return -EIO;
+                if ((size_t)s > lsize || lit_len > lsize - (size_t)s) return -EIO;
                 lit_len += s;
             } while (s == 255U);
         }
-        if (lit_len > (size_t)(iend - ip) || op + lit_len > lsize) return -EIO;
+        if (lit_len > (size_t)(iend - ip) || lit_len > lsize - op) return -EIO;
         memcpy(dst + op, ip, lit_len);
         ip += lit_len;
         op += lit_len;
@@ -452,11 +452,11 @@ static int zfs_decompress_lz4(const uint8_t *src, size_t psize, uint8_t *dst, si
             do {
                 if (ip >= iend) return -EIO;
                 s = *ip++;
-                if (match_len > lsize - s) return -EIO;
+                if ((size_t)s > lsize || match_len > lsize - (size_t)s) return -EIO;
                 match_len += s;
             } while (s == 255U);
         }
-        if (op + match_len > lsize) return -EIO;
+        if (match_len > lsize - op) return -EIO;
         size_t mpos = op - (size_t)offset;
         for (size_t k = 0; k < match_len; k++) {
             dst[op++] = dst[mpos + k];
@@ -535,7 +535,7 @@ static int zfs_decompress_buf(uint8_t comp, const uint8_t *src, size_t psize, ui
         memset(dst, 0, lsize);
         uLongf out_len = (uLongf)lsize;
         int zrc = uncompress(dst, &out_len, src, (uLong)psize);
-        if (zrc != Z_OK && zrc != Z_BUF_ERROR) return -EIO;
+        if (zrc != Z_OK) return -EIO;
         return 0;
     }
     if (comp == 14U) { /* ZLE */

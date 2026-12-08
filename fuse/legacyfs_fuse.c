@@ -57,10 +57,19 @@ static int lfs_fuse_getattr(const char *path, struct stat *stbuf, struct fuse_fi
 typedef struct {
     void *buf;
     fuse_fill_dir_t filler;
+    int seen_dot;
+    int seen_dotdot;
 } fuse_dir_pack_t;
 
 static int fuse_readdir_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_ftype_t ftype) {
     fuse_dir_pack_t *pk = (fuse_dir_pack_t *)user_ctx;
+    if (strcmp(name, ".") == 0) {
+        if (pk->seen_dot) return 0;
+        pk->seen_dot = 1;
+    } else if (strcmp(name, "..") == 0) {
+        if (pk->seen_dotdot) return 0;
+        pk->seen_dotdot = 1;
+    }
     struct stat st;
     memset(&st, 0, sizeof(st));
     st.st_ino = (ino_t)ino;
@@ -86,10 +95,12 @@ static int lfs_fuse_readdir(
     uint64_t ino = 0;
     int rc = legacyfs_lookup_path(g_state.fs, path, &ino);
     if (rc == 0) {
-        filler(buf, ".", NULL, 0, (enum fuse_fill_dir_flags)0);
-        filler(buf, "..", NULL, 0, (enum fuse_fill_dir_flags)0);
-        fuse_dir_pack_t pk = { buf, filler };
+        fuse_dir_pack_t pk = { buf, filler, 0, 0 };
         rc = legacyfs_readdir(g_state.fs, ino, fuse_readdir_cb, &pk);
+        if (rc == 0) {
+            if (!pk.seen_dot) filler(buf, ".", NULL, 0, (enum fuse_fill_dir_flags)0);
+            if (!pk.seen_dotdot) filler(buf, "..", NULL, 0, (enum fuse_fill_dir_flags)0);
+        }
     }
     pthread_mutex_unlock(&g_state.lock);
     return rc;
@@ -175,26 +186,50 @@ static const struct fuse_operations k_fuse_ops = {
     .destroy  = lfs_fuse_destroy,
 };
 
+static int parse_u32_id(const char *s, unsigned long *out) {
+    if (!s || !s[0] || s[0] == '-' || s[0] == '+') return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || val > (unsigned long)UINT32_MAX) {
+        return -1;
+    }
+    *out = val;
+    return 0;
+}
+
 /* Parse -o options list, extracting uid=/gid=/type= and filtering options unknown to FUSE3/FUSE-T */
-static void filter_mount_options(
+static int filter_mount_options(
     const char *raw_opts,
     legacyfs_kind_t *forced_kind,
     char *out_opts,
     size_t out_cap
 ) {
-    if (!raw_opts || !raw_opts[0]) return;
+    if (!raw_opts || !raw_opts[0]) return 0;
 
     char *copy = strdup(raw_opts);
-    if (!copy) return;
+    if (!copy) return -1;
 
     char *saveptr = NULL;
     for (char *tok = strtok_r(copy, ",", &saveptr); tok != NULL; tok = strtok_r(NULL, ",", &saveptr)) {
         if (strncmp(tok, "uid=", 4) == 0) {
+            unsigned long v = 0;
+            if (parse_u32_id(tok + 4, &v) != 0) {
+                fprintf(stderr, "legacyfs-mount: invalid uid option '%s'\n", tok);
+                free(copy);
+                return -1;
+            }
             g_state.override_uid = 1;
-            g_state.uid = (uid_t)strtoul(tok + 4, NULL, 10);
+            g_state.uid = (uid_t)v;
         } else if (strncmp(tok, "gid=", 4) == 0) {
+            unsigned long v = 0;
+            if (parse_u32_id(tok + 4, &v) != 0) {
+                fprintf(stderr, "legacyfs-mount: invalid gid option '%s'\n", tok);
+                free(copy);
+                return -1;
+            }
             g_state.override_gid = 1;
-            g_state.gid = (gid_t)strtoul(tok + 4, NULL, 10);
+            g_state.gid = (gid_t)v;
         } else if (strncmp(tok, "type=", 5) == 0 || strncmp(tok, "fstype=", 7) == 0) {
             const char *val = strchr(tok, '=') + 1;
             legacyfs_kind_t parsed = legacyfs_kind_from_name(val);
@@ -214,6 +249,7 @@ static void filter_mount_options(
         }
     }
     free(copy);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -258,9 +294,13 @@ int main(int argc, char **argv) {
             legacyfs_kind_t k = legacyfs_kind_from_name(argv[++i]);
             if (k != LEGACYFS_KIND_UNKNOWN) forced_kind = k;
         } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
-            filter_mount_options(argv[++i], &forced_kind, filtered_opts, sizeof(filtered_opts));
+            if (filter_mount_options(argv[++i], &forced_kind, filtered_opts, sizeof(filtered_opts)) != 0) {
+                return 1;
+            }
         } else if (strncmp(a, "-o", 2) == 0 && a[2] != '\0') {
-            filter_mount_options(a + 2, &forced_kind, filtered_opts, sizeof(filtered_opts));
+            if (filter_mount_options(a + 2, &forced_kind, filtered_opts, sizeof(filtered_opts)) != 0) {
+                return 1;
+            }
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
             printf("legacyfs-mount %s\n", legacyfs_version());
             return 0;
