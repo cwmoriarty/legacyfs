@@ -24,6 +24,7 @@
 #define BCH_MAX_NODE_VISITS         2048U
 #define BCH_MAX_NODE_SIZE           (1024U * 1024U)
 #define BCH_MAX_EXTENT_BYTES        (16U * 1024U * 1024U)
+#define BCH_NODE_CACHE_SLOTS        8U
 
 /* Superblock field types */
 #define BCH_SB_FIELD_members_v1     1U
@@ -111,6 +112,16 @@ typedef struct {
 } bch_bkey_format_t;
 
 typedef struct {
+    int valid;
+    int pin;
+    uint8_t dev;
+    uint64_t offset_sec;
+    size_t size;
+    uint64_t lru_tick;
+    uint8_t *data;
+} bch_node_cache_entry_t;
+
+typedef struct {
     uint32_t block_size;
     uint32_t btree_node_size;
     uint64_t time_base_lo;
@@ -119,7 +130,17 @@ typedef struct {
     uint8_t nr_devices;
     uint8_t dev_idx;
     bch_tree_root_t roots[3]; /* 0=extents, 1=inodes, 2=dirents */
+    bch_node_cache_entry_t node_cache[BCH_NODE_CACHE_SLOTS];
+    uint64_t cache_tick;
 } bch_priv_t;
+
+static void bch_free_priv(bch_priv_t *priv) {
+    if (!priv) return;
+    for (size_t i = 0; i < BCH_NODE_CACHE_SLOTS; i++) {
+        free(priv->node_cache[i].data);
+    }
+    free(priv);
+}
 
 static int bch_bpos_cmp(bch_bpos_t a, bch_bpos_t b) {
     if (a.inode != b.inode) return a.inode < b.inode ? -1 : 1;
@@ -216,16 +237,23 @@ static int bch_decode_bkey(
         size_t hdr_bytes = (size_t)fmt->key_u64s * 8U;
         if (hdr_bytes > total_bytes) return -EIO;
 
-        /* Packed fields in LE order from bit 24 upwards:
-         * field 5 (version_lo), 4 (version_hi), 3 (size), 2 (snapshot), 1 (offset), 0 (inode) */
+        /* Packed fields in LE order from MSB (hdr_bytes * 8) downward:
+         * unused padding sits just above bit 24, below field 5 (version_lo) .. field 0 (inode). */
         uint64_t fvals[6];
-        for (int i = 0; i < 6; i++) fvals[i] = fmt->field_offset[i];
+        size_t sum_bits = 0;
+        for (int i = 0; i < 6; i++) {
+            fvals[i] = fmt->field_offset[i];
+            if (fmt->bits_per_field[i] > 64U) return -EIO;
+            sum_bits += fmt->bits_per_field[i];
+        }
 
-        size_t bit_pos = 24U;
+        size_t hdr_bits = hdr_bytes * 8U;
+        if (hdr_bits < 24U || sum_bits > hdr_bits - 24U) return -EIO;
+
+        size_t bit_pos = hdr_bits - sum_bits;
         for (int f = 5; f >= 0; f--) {
             uint8_t bits = fmt->bits_per_field[f];
-            if (bits > 64U || bit_pos + (size_t)bits > hdr_bytes * 8U) return -EIO;
-            if (bits > 0) {
+            if (bits > 0U) {
                 fvals[f] = fmt->field_offset[f] + bch_extract_bits_le(raw, hdr_bytes, bit_pos, bits);
                 bit_pos += bits;
             }
@@ -361,6 +389,41 @@ static int bch_decompress_gzip(const uint8_t *src, size_t src_len, uint8_t *dst,
     return (rc == Z_STREAM_END || rc == Z_OK || rc == Z_BUF_ERROR) ? 0 : -EIO;
 }
 
+static int bch_read_from_ptrs_ex(
+    const legacyfs_t *fs,
+    const bch_ptr_t *ptrs,
+    size_t nr_ptrs,
+    size_t length,
+    void *dst,
+    uint8_t *out_dev,
+    uint64_t *out_off_sec
+) {
+    size_t ndevs = lfs_device_count(fs);
+    int last_err = -EIO;
+    for (size_t i = 0; i < nr_ptrs; i++) {
+        if (ptrs[i].unwritten) {
+            memset(dst, 0, length);
+            if (out_dev) *out_dev = ptrs[i].dev;
+            if (out_off_sec) *out_off_sec = ptrs[i].offset_sec;
+            return 0;
+        }
+        if ((size_t)ptrs[i].dev >= ndevs) {
+            last_err = -EIO;
+            continue;
+        }
+        size_t di = (size_t)ptrs[i].dev;
+        if (ptrs[i].offset_sec > UINT64_MAX >> 9) continue;
+        uint64_t byte_off = ptrs[i].offset_sec << 9;
+        last_err = lfs_read_dev_bytes(fs, di, byte_off, length, dst);
+        if (last_err == 0) {
+            if (out_dev) *out_dev = ptrs[i].dev;
+            if (out_off_sec) *out_off_sec = ptrs[i].offset_sec;
+            return 0;
+        }
+    }
+    return last_err;
+}
+
 static int bch_read_from_ptrs(
     const legacyfs_t *fs,
     const bch_ptr_t *ptrs,
@@ -368,20 +431,96 @@ static int bch_read_from_ptrs(
     size_t length,
     void *dst
 ) {
+    return bch_read_from_ptrs_ex(fs, ptrs, nr_ptrs, length, dst, NULL, NULL);
+}
+
+static int bch_node_get(
+    const legacyfs_t *fs,
+    bch_priv_t *priv,
+    const bch_ptr_t *ptrs,
+    size_t nr_ptrs,
+    size_t nsz,
+    const uint8_t **out_data,
+    int *out_slot
+) {
     size_t ndevs = lfs_device_count(fs);
-    int last_err = -EIO;
     for (size_t i = 0; i < nr_ptrs; i++) {
-        if (ptrs[i].unwritten) {
-            memset(dst, 0, length);
-            return 0;
+        if (ptrs[i].unwritten || (size_t)ptrs[i].dev >= ndevs) continue;
+        for (size_t s = 0; s < BCH_NODE_CACHE_SLOTS; s++) {
+            bch_node_cache_entry_t *e = &priv->node_cache[s];
+            if (e->valid && e->dev == ptrs[i].dev && e->offset_sec == ptrs[i].offset_sec && e->size == nsz) {
+                e->lru_tick = ++priv->cache_tick;
+                e->pin++;
+                *out_data = e->data;
+                *out_slot = (int)s;
+                return 0;
+            }
         }
-        size_t di = (ptrs[i].dev < ndevs) ? (size_t)ptrs[i].dev : 0U;
-        if (ptrs[i].offset_sec > UINT64_MAX >> 9) continue;
-        uint64_t byte_off = ptrs[i].offset_sec << 9;
-        last_err = lfs_read_dev_bytes(fs, di, byte_off, length, dst);
-        if (last_err == 0) return 0;
     }
-    return last_err;
+
+    int victim = -1;
+    uint64_t best_tick = UINT64_MAX;
+    for (size_t s = 0; s < BCH_NODE_CACHE_SLOTS; s++) {
+        bch_node_cache_entry_t *e = &priv->node_cache[s];
+        if (e->pin > 0) continue;
+        if (!e->valid) {
+            victim = (int)s;
+            break;
+        }
+        if (e->lru_tick < best_tick) {
+            best_tick = e->lru_tick;
+            victim = (int)s;
+        }
+    }
+
+    if (victim >= 0) {
+        bch_node_cache_entry_t *e = &priv->node_cache[victim];
+        if (!e->data || e->size != nsz) {
+            uint8_t *nbuf = (uint8_t *)malloc(nsz);
+            if (!nbuf) return -ENOMEM;
+            free(e->data);
+            e->data = nbuf;
+            e->size = nsz;
+            e->valid = 0;
+        }
+        uint8_t hit_dev = 0;
+        uint64_t hit_off = 0;
+        int rc = bch_read_from_ptrs_ex(fs, ptrs, nr_ptrs, nsz, e->data, &hit_dev, &hit_off);
+        if (rc != 0) {
+            e->valid = 0;
+            return rc;
+        }
+        e->valid = 1;
+        e->dev = hit_dev;
+        e->offset_sec = hit_off;
+        e->lru_tick = ++priv->cache_tick;
+        e->pin = 1;
+        *out_data = e->data;
+        *out_slot = victim;
+        return 0;
+    }
+
+    /* All cache slots are pinned (deep recursion); fall back to transient allocation */
+    uint8_t *tmp = (uint8_t *)malloc(nsz);
+    if (!tmp) return -ENOMEM;
+    int rc = bch_read_from_ptrs(fs, ptrs, nr_ptrs, nsz, tmp);
+    if (rc != 0) {
+        free(tmp);
+        return rc;
+    }
+    *out_data = tmp;
+    *out_slot = -1;
+    return 0;
+}
+
+static void bch_node_put(bch_priv_t *priv, const uint8_t *data, int slot) {
+    if (slot >= 0 && (size_t)slot < BCH_NODE_CACHE_SLOTS) {
+        if (priv->node_cache[slot].pin > 0) {
+            priv->node_cache[slot].pin--;
+        }
+    } else {
+        free((void *)data);
+    }
 }
 
 /* Callback invoked for each leaf key overlapping the requested [min_pos, max_pos] range.
@@ -389,6 +528,7 @@ static int bch_read_from_ptrs(
 typedef int (*bch_key_cb)(void *ctx, const bch_key_t *k);
 
 typedef struct {
+    unsigned btree_id;
     bch_bpos_t min_pos;
     bch_bpos_t max_pos;
     bch_key_cb cb;
@@ -397,9 +537,90 @@ typedef struct {
     int stopped;
 } bch_walk_ctx_t;
 
+typedef struct {
+    bch_key_t k;
+    uint32_t ord;
+} bch_node_key_t;
+
+static int bch_node_key_cmp(const void *pa, const void *pb) {
+    const bch_node_key_t *a = (const bch_node_key_t *)pa;
+    const bch_node_key_t *b = (const bch_node_key_t *)pb;
+    int c = bch_bpos_cmp(a->k.p, b->k.p);
+    if (c != 0) return c;
+    /* Newer bset/key (higher ord) sorts first so it shadows older entries at the same bpos */
+    if (a->ord != b->ord) return (a->ord > b->ord) ? -1 : 1;
+    return 0;
+}
+
 static int bch_walk_node(
     const legacyfs_t *fs,
-    const bch_priv_t *priv,
+    bch_priv_t *priv,
+    uint8_t level,
+    const bch_ptr_t *ptrs,
+    size_t nr_ptrs,
+    int depth,
+    bch_walk_ctx_t *w
+);
+
+static int bch_process_node_key(
+    const legacyfs_t *fs,
+    bch_priv_t *priv,
+    uint8_t level,
+    int depth,
+    bch_walk_ctx_t *w,
+    const bch_key_t *k
+) {
+    if (k->type == BCH_KEY_TYPE_deleted ||
+        k->type == BCH_KEY_TYPE_whiteout ||
+        k->type == BCH_KEY_TYPE_hash_whiteout) {
+        return 0;
+    }
+
+    if (level == 0U) {
+        /* Leaf node: check if key is in [min_pos, max_pos] (for extents, check interval overlap) */
+        if (k->type == BCH_KEY_TYPE_extent || k->type == BCH_KEY_TYPE_inline_data) {
+            if (k->p.inode < w->min_pos.inode || k->p.inode > w->max_pos.inode) return 0;
+            uint64_t ext_end = k->p.offset;
+            uint64_t ext_start = (k->p.offset >= k->size) ? (k->p.offset - k->size) : 0ULL;
+            if (ext_end <= w->min_pos.offset || ext_start > w->max_pos.offset) return 0;
+        } else {
+            if (bch_bpos_cmp(k->p, w->min_pos) < 0 || bch_bpos_cmp(k->p, w->max_pos) > 0) {
+                return 0;
+            }
+        }
+        if (w->cb(w->user_ctx, k) != 0) {
+            w->stopped = 1;
+        }
+        return 0;
+    }
+
+    /* Internal node: descend into child pointers overlapping [min_pos, max_pos] */
+    if (k->type != BCH_KEY_TYPE_btree_ptr && k->type != BCH_KEY_TYPE_btree_ptr_v2) {
+        return 0;
+    }
+    bch_ptr_t cptrs[4];
+    bch_bpos_t cmin = { 0, 0, 0 };
+    int has_cmin = 0;
+    size_t nptrs = bch_extract_btree_ptrs(k->type, k->val, k->val_len, cptrs, &cmin, &has_cmin);
+    if (nptrs == 0) return 0;
+
+    /* k->p is child's max_key; skip if child_max < min_pos or (has_cmin && out of range) */
+    if (bch_bpos_cmp(k->p, w->min_pos) < 0) return 0;
+    if (has_cmin) {
+        if (w->btree_id == BCH_BTREE_ID_extents) {
+            /* Extents are end-keyed: do not prune on cmin.offset > max_pos.offset for same inode */
+            if (cmin.inode > w->max_pos.inode) return 0;
+        } else {
+            if (bch_bpos_cmp(cmin, w->max_pos) > 0) return 0;
+        }
+    }
+
+    return bch_walk_node(fs, priv, (uint8_t)(level - 1U), cptrs, nptrs, depth + 1, w);
+}
+
+static int bch_walk_node(
+    const legacyfs_t *fs,
+    bch_priv_t *priv,
     uint8_t level,
     const bch_ptr_t *ptrs,
     size_t nr_ptrs,
@@ -413,17 +634,13 @@ static int bch_walk_node(
     size_t nsz = priv->btree_node_size;
     if (nsz < 512U || nsz > BCH_MAX_NODE_SIZE) return -EIO;
 
-    uint8_t *node = (uint8_t *)malloc(nsz);
-    if (!node) return -ENOMEM;
-
-    int rc = bch_read_from_ptrs(fs, ptrs, nr_ptrs, nsz, node);
-    if (rc != 0) {
-        free(node);
-        return rc;
-    }
+    const uint8_t *node = NULL;
+    int cache_slot = -1;
+    int rc = bch_node_get(fs, priv, ptrs, nr_ptrs, nsz, &node, &cache_slot);
+    if (rc != 0) return rc;
 
     if (nsz < 160U) {
-        free(node);
+        bch_node_put(priv, node, cache_slot);
         return -EIO;
     }
 
@@ -437,12 +654,14 @@ static int bch_walk_node(
 
     uint64_t node_seq = lfs_le64(node + 136U);
     size_t bset_hdr_off = 136U;
-    int first_bset = 1;
+    size_t bset_offs[256];
+    size_t bset_lens[256];
+    size_t nbsets = 0;
 
-    while (bset_hdr_off + 24U <= nsz && !w->stopped) {
+    while (bset_hdr_off + 24U <= nsz && nbsets < 256U) {
         uint64_t seq = lfs_le64(node + bset_hdr_off);
         uint16_t u64s = lfs_le16(node + bset_hdr_off + 22U);
-        if (!first_bset && (seq != node_seq || u64s == 0U)) {
+        if (nbsets > 0 && (seq != node_seq || u64s == 0U)) {
             break;
         }
         size_t data_off = bset_hdr_off + 24U;
@@ -450,7 +669,19 @@ static int bch_walk_node(
         if (data_off + data_bytes > nsz) {
             break;
         }
+        bset_offs[nbsets] = data_off;
+        bset_lens[nbsets] = data_bytes;
+        nbsets++;
 
+        size_t next_bne = bch_align_up(data_off + data_bytes, priv->block_size);
+        if (next_bne + 40U > nsz) break;
+        bset_hdr_off = next_bne + 16U; /* skip 16-byte btree_node_entry.csum */
+    }
+
+    if (nbsets == 1U) {
+        /* Fast path: single bset, no cross-bset shadowing needed */
+        size_t data_off = bset_offs[0];
+        size_t data_bytes = bset_lens[0];
         size_t pos = 0;
         while (pos + 8U <= data_bytes && !w->stopped) {
             bch_key_t k;
@@ -459,65 +690,72 @@ static int bch_walk_node(
                 break;
             }
             pos += kbytes;
-
-            if (k.type == BCH_KEY_TYPE_deleted ||
-                k.type == BCH_KEY_TYPE_whiteout ||
-                k.type == BCH_KEY_TYPE_hash_whiteout) {
-                continue;
+            rc = bch_process_node_key(fs, priv, level, depth, w, &k);
+            if (rc != 0) {
+                bch_node_put(priv, node, cache_slot);
+                return rc;
             }
+        }
+    } else if (nbsets > 1U) {
+        /* Multi-bset merge: newer bset entries (including whiteouts/deleted) shadow older entries at the same bpos */
+        bch_node_key_t *keys = NULL;
+        size_t kcount = 0;
+        size_t kcap = 0;
+        uint32_t ord = 0;
 
-            if (level == 0U) {
-                /* Leaf node: check if key is in [min_pos, max_pos] (for extents, check interval overlap) */
-                if (k.type == BCH_KEY_TYPE_extent || k.type == BCH_KEY_TYPE_inline_data) {
-                    if (k.p.inode < w->min_pos.inode || k.p.inode > w->max_pos.inode) continue;
-                    uint64_t ext_end = k.p.offset;
-                    uint64_t ext_start = (k.p.offset >= k.size) ? (k.p.offset - k.size) : 0ULL;
-                    if (ext_end <= w->min_pos.offset || ext_start > w->max_pos.offset) continue;
-                } else {
-                    if (bch_bpos_cmp(k.p, w->min_pos) < 0 || bch_bpos_cmp(k.p, w->max_pos) > 0) {
-                        continue;
-                    }
-                }
-                if (w->cb(w->user_ctx, &k) != 0) {
-                    w->stopped = 1;
+        for (size_t bi = 0; bi < nbsets; bi++) {
+            size_t data_off = bset_offs[bi];
+            size_t data_bytes = bset_lens[bi];
+            size_t pos = 0;
+            while (pos + 8U <= data_bytes) {
+                bch_key_t k;
+                size_t kbytes = 0;
+                if (bch_decode_bkey(node + data_off + pos, data_bytes - pos, &fmt, &k, &kbytes) != 0) {
                     break;
                 }
-            } else {
-                /* Internal node: descend into child pointers overlapping [min_pos, max_pos] */
-                if (k.type != BCH_KEY_TYPE_btree_ptr && k.type != BCH_KEY_TYPE_btree_ptr_v2) {
-                    continue;
+                pos += kbytes;
+                if (kcount == kcap) {
+                    size_t ncap = kcap ? kcap * 2U : 64U;
+                    bch_node_key_t *nk = (bch_node_key_t *)realloc(keys, ncap * sizeof(bch_node_key_t));
+                    if (!nk) {
+                        free(keys);
+                        bch_node_put(priv, node, cache_slot);
+                        return -ENOMEM;
+                    }
+                    keys = nk;
+                    kcap = ncap;
                 }
-                bch_ptr_t cptrs[4];
-                bch_bpos_t cmin = { 0, 0, 0 };
-                int has_cmin = 0;
-                size_t nptrs = bch_extract_btree_ptrs(k.type, k.val, k.val_len, cptrs, &cmin, &has_cmin);
-                if (nptrs == 0) continue;
-
-                /* k.p is child's max_key; skip if child_max < min_pos or (has_cmin && cmin > max_pos) */
-                if (bch_bpos_cmp(k.p, w->min_pos) < 0) continue;
-                if (has_cmin && bch_bpos_cmp(cmin, w->max_pos) > 0) continue;
-
-                rc = bch_walk_node(fs, priv, (uint8_t)(level - 1U), cptrs, nptrs, depth + 1, w);
-                if (rc != 0) {
-                    free(node);
-                    return rc;
-                }
+                keys[kcount].k = k;
+                keys[kcount].ord = ord++;
+                kcount++;
             }
         }
 
-        first_bset = 0;
-        size_t next_bne = bch_align_up(data_off + data_bytes, priv->block_size);
-        if (next_bne + 40U > nsz) break;
-        bset_hdr_off = next_bne + 16U; /* skip 16-byte btree_node_entry.csum */
+        if (kcount > 1U) {
+            qsort(keys, kcount, sizeof(bch_node_key_t), bch_node_key_cmp);
+        }
+
+        for (size_t i = 0; i < kcount && !w->stopped; i++) {
+            if (i > 0U && bch_bpos_cmp(keys[i].k.p, keys[i - 1U].k.p) == 0) {
+                continue;
+            }
+            rc = bch_process_node_key(fs, priv, level, depth, w, &keys[i].k);
+            if (rc != 0) {
+                free(keys);
+                bch_node_put(priv, node, cache_slot);
+                return rc;
+            }
+        }
+        free(keys);
     }
 
-    free(node);
+    bch_node_put(priv, node, cache_slot);
     return 0;
 }
 
 static int bch_walk_tree(
     const legacyfs_t *fs,
-    const bch_priv_t *priv,
+    bch_priv_t *priv,
     unsigned btree_id,
     bch_bpos_t min_pos,
     bch_bpos_t max_pos,
@@ -527,6 +765,7 @@ static int bch_walk_tree(
     if (btree_id >= 3U || !priv->roots[btree_id].present) return -ENOENT;
     bch_walk_ctx_t w;
     memset(&w, 0, sizeof(w));
+    w.btree_id = btree_id;
     w.min_pos = min_pos;
     w.max_pos = max_pos;
     w.cb = cb;
@@ -732,7 +971,7 @@ static int bch_mount(legacyfs_t *fs) {
     free(var_buf);
 
     if (!priv->roots[BCH_BTREE_ID_inodes].present) {
-        free(priv);
+        bch_free_priv(priv);
         return -EINVAL;
     }
 
@@ -749,7 +988,7 @@ static int bch_mount(legacyfs_t *fs) {
     bch_bpos_t rmax = { 0ULL, BCH_ROOT_INO, UINT32_MAX };
     rc = bch_walk_tree(fs, priv, BCH_BTREE_ID_inodes, rmin, rmax, bch_inode_cb, &rctx);
     if (rc != 0 || !rctx.found) {
-        free(priv);
+        bch_free_priv(priv);
         fs->priv = NULL;
         return rc ? rc : -ENOENT;
     }
@@ -759,7 +998,7 @@ static int bch_mount(legacyfs_t *fs) {
 
 static void bch_unmount(legacyfs_t *fs) {
     if (fs && fs->priv) {
-        free(fs->priv);
+        bch_free_priv((bch_priv_t *)fs->priv);
         fs->priv = NULL;
     }
 }
@@ -779,7 +1018,7 @@ static int bch_statfs(legacyfs_t *fs, legacyfs_statfs_t *out) {
 }
 
 static int bch_getattr(legacyfs_t *fs, uint64_t ino, legacyfs_attr_t *out_attr) {
-    const bch_priv_t *priv = (const bch_priv_t *)fs->priv;
+    bch_priv_t *priv = (bch_priv_t *)fs->priv;
     bch_inode_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.priv = priv;
@@ -833,7 +1072,7 @@ static int bch_dirent_cb(void *ctx_ptr, const bch_key_t *k) {
 }
 
 static int bch_readdir(legacyfs_t *fs, uint64_t dir_ino, legacyfs_readdir_cb cb, void *user_ctx) {
-    const bch_priv_t *priv = (const bch_priv_t *)fs->priv;
+    bch_priv_t *priv = (bch_priv_t *)fs->priv;
     legacyfs_attr_t attr;
     int rc = bch_getattr(fs, dir_ino, &attr);
     if (rc != 0) return rc;
@@ -920,16 +1159,20 @@ static int bch_extent_cb(void *ctx_ptr, const bch_key_t *k) {
         } else if (tag == BCH_EXTENT_ENTRY_crc64) {
             if (pos + 16U > k->val_len) break;
             comp_type = (uint8_t)((w0 >> 10) & 0x7FULL);
-            comp_bytes = (size_t)(((w0 >> 17) & 0x3FFULL) + 1ULL) << 9;
-            uncomp_bytes = (size_t)(((w0 >> 27) & 0x3FFULL) + 1ULL) << 9;
-            slice_off = (size_t)((w0 >> 37) & 0x3FFULL) << 9;
+            comp_bytes = (size_t)(((w0 >> 17) & 0x1FFULL) + 1ULL) << 9;
+            uncomp_bytes = (size_t)(((w0 >> 26) & 0x1FFULL) + 1ULL) << 9;
+            slice_off = (size_t)((w0 >> 35) & 0x1FFULL) << 9;
             pos += 16U;
         } else if (tag == BCH_EXTENT_ENTRY_crc128) {
-            if (pos + 24U > k->val_len) break;
-            comp_type = (uint8_t)((w0 >> 12) & 0xFFULL);
-            comp_bytes = (size_t)(((w0 >> 33) & 0x1FFFULL) + 1ULL) << 9;
-            uncomp_bytes = (size_t)(((w0 >> 46) & 0x1FFFULL) + 1ULL) << 9;
-            pos += 24U;
+            if (pos + 32U > k->val_len) break;
+            uint64_t w1 = lfs_le64(k->val + pos + 8U);
+            comp_bytes = (size_t)(((w0 >> 11) & 0x1FFFULL) + 1ULL) << 9;
+            uncomp_bytes = (size_t)(((w0 >> 24) & 0x1FFFULL) + 1ULL) << 9;
+            slice_off = (size_t)((w0 >> 37) & 0x1FFFULL) << 9;
+            uint64_t live_sec = ((w0 >> 50) & 0x1FFFULL) + 1ULL;
+            (void)live_sec;
+            comp_type = (uint8_t)((w1 >> 13) & 0x7FULL);
+            pos += 32U;
         } else if (tag == BCH_EXTENT_ENTRY_stripe_ptr || tag == BCH_EXTENT_ENTRY_rebalance) {
             pos += 8U;
         } else {
@@ -1023,7 +1266,7 @@ static int bch_read_data(
     size_t to_read = (length < rem) ? length : (size_t)rem;
     memset(buffer, 0, to_read);
 
-    const bch_priv_t *priv = (const bch_priv_t *)fs->priv;
+    bch_priv_t *priv = (bch_priv_t *)fs->priv;
     if (!priv->roots[BCH_BTREE_ID_extents].present) {
         if (out_read) *out_read = to_read;
         return 0;

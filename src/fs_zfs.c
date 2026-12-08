@@ -51,6 +51,8 @@ static uint64_t zfs_u64(const void *p, int le) {
 
 #define ZFS_MAX_TOP_VDEVS       32U
 #define ZFS_MAX_CHILDREN        32U
+#define ZFS_BLK_CACHE_SLOTS     4U
+#define ZFS_BLK_CACHE_MAX_SIZE  (1024U * 1024U)
 
 typedef enum {
     ZFS_VDEV_DISK = 0,
@@ -571,6 +573,15 @@ typedef struct {
 } zfs_sa_layout_t;
 
 typedef struct {
+    int valid;
+    uint32_t vdev_id;
+    uint64_t dva_off;
+    size_t lsize;
+    uint64_t lru_tick;
+    uint8_t *data;
+} zfs_blk_cache_entry_t;
+
+typedef struct {
     int pool_is_le;
     uint64_t ub_txg;
     uint8_t mos_os[4096];
@@ -592,7 +603,76 @@ typedef struct {
     uint8_t *cached_dn_buf;
     size_t cached_dn_len;
     int has_dn_cache;
+
+    /* 4-entry LRU decompressed block cache keyed by (dva0_vdev, dva0_offset, lsize) */
+    zfs_blk_cache_entry_t blk_cache[ZFS_BLK_CACHE_SLOTS];
+    uint64_t blk_cache_tick;
 } zfs_priv_t;
+
+static void zfs_free_priv(zfs_priv_t *p) {
+    if (!p) return;
+    free(p->cached_dn_buf);
+    for (size_t i = 0; i < ZFS_BLK_CACHE_SLOTS; i++) {
+        free(p->blk_cache[i].data);
+    }
+    free(p);
+}
+
+static int zfs_blk_cache_lookup(
+    zfs_priv_t *priv,
+    uint32_t vdev_id,
+    uint64_t dva_off,
+    size_t lsize,
+    uint8_t **out_buf
+) {
+    for (size_t i = 0; i < ZFS_BLK_CACHE_SLOTS; i++) {
+        zfs_blk_cache_entry_t *e = &priv->blk_cache[i];
+        if (e->valid && e->vdev_id == vdev_id && e->dva_off == dva_off && e->lsize == lsize) {
+            uint8_t *copy = (uint8_t *)malloc(lsize);
+            if (!copy) return -ENOMEM;
+            memcpy(copy, e->data, lsize);
+            e->lru_tick = ++priv->blk_cache_tick;
+            *out_buf = copy;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void zfs_blk_cache_store(
+    zfs_priv_t *priv,
+    uint32_t vdev_id,
+    uint64_t dva_off,
+    size_t lsize,
+    const uint8_t *data
+) {
+    size_t victim = 0;
+    uint64_t best_tick = UINT64_MAX;
+    for (size_t i = 0; i < ZFS_BLK_CACHE_SLOTS; i++) {
+        zfs_blk_cache_entry_t *e = &priv->blk_cache[i];
+        if (!e->valid) {
+            victim = i;
+            break;
+        }
+        if (e->lru_tick < best_tick) {
+            best_tick = e->lru_tick;
+            victim = i;
+        }
+    }
+    zfs_blk_cache_entry_t *slot = &priv->blk_cache[victim];
+    if (!slot->data || slot->lsize != lsize) {
+        uint8_t *nbuf = (uint8_t *)malloc(lsize);
+        if (!nbuf) return;
+        free(slot->data);
+        slot->data = nbuf;
+    }
+    memcpy(slot->data, data, lsize);
+    slot->valid = 1;
+    slot->vdev_id = vdev_id;
+    slot->dva_off = dva_off;
+    slot->lsize = lsize;
+    slot->lru_tick = ++priv->blk_cache_tick;
+}
 
 static int zfs_bp_is_le(const uint8_t bp[128], int pool_is_le) {
     uint64_t le_prop = lfs_le64(bp + 48U);
@@ -821,7 +901,7 @@ static int zfs_read_bp_depth(
     size_t *out_lsize
 ) {
     if (gang_depth > 3) return -ELOOP;
-    const zfs_priv_t *priv = (const zfs_priv_t *)fs->priv;
+    zfs_priv_t *priv = (zfs_priv_t *)fs->priv;
     int le = zfs_bp_is_le(bp, pool_is_le);
     uint64_t prop = zfs_u64(bp + 48U, le);
     int embed = (int)((prop >> 39) & 1ULL);
@@ -874,6 +954,18 @@ static int zfs_read_bp_depth(
         *out_buf = dst;
         *out_lsize = lsize;
         return 0;
+    }
+
+    int can_cache = (priv != NULL && (dva0_w0 & 0xFFFFFFULL) != 0 && lsize <= ZFS_BLK_CACHE_MAX_SIZE);
+    uint32_t cache_vdev = (uint32_t)(dva0_w0 >> 32);
+    uint64_t cache_off = (zfs_u64(bp + 8U, le) & ~(1ULL << 63)) << 9;
+    if (can_cache) {
+        int hit = zfs_blk_cache_lookup(priv, cache_vdev, cache_off, lsize, out_buf);
+        if (hit < 0) return hit;
+        if (hit > 0) {
+            *out_lsize = lsize;
+            return 0;
+        }
     }
 
     uint8_t comp = (uint8_t)((prop >> 32) & 0x7FULL);
@@ -929,6 +1021,7 @@ static int zfs_read_bp_depth(
             last_err = zfs_decompress_buf(comp, gcomp, gpos, dst, lsize);
             free(gcomp);
             if (last_err == 0) {
+                if (can_cache) zfs_blk_cache_store(priv, cache_vdev, cache_off, lsize, dst);
                 *out_buf = dst;
                 *out_lsize = lsize;
                 return 0;
@@ -952,6 +1045,7 @@ static int zfs_read_bp_depth(
         last_err = zfs_decompress_buf(comp, pbuf, psize, dst, lsize);
         free(pbuf);
         if (last_err == 0) {
+            if (can_cache) zfs_blk_cache_store(priv, cache_vdev, cache_off, lsize, dst);
             *out_buf = dst;
             *out_lsize = lsize;
             return 0;
@@ -1478,7 +1572,7 @@ static int zfs_mount(legacyfs_t *fs) {
     free(ub_ring);
 
     if (!found_mos) {
-        free(p);
+        zfs_free_priv(p);
         fs->priv = NULL;
         return -EINVAL;
     }
@@ -1559,8 +1653,7 @@ static int zfs_mount(legacyfs_t *fs) {
     return 0;
 
 fail:
-    free(p->cached_dn_buf);
-    free(p);
+    zfs_free_priv(p);
     fs->priv = NULL;
     return rc ? rc : -EINVAL;
 }
@@ -1568,8 +1661,7 @@ fail:
 static void zfs_unmount(legacyfs_t *fs) {
     zfs_priv_t *p = (zfs_priv_t *)fs->priv;
     if (p) {
-        free(p->cached_dn_buf);
-        free(p);
+        zfs_free_priv(p);
         fs->priv = NULL;
     }
 }

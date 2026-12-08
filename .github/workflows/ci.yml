@@ -27,7 +27,7 @@ jobs:
       - name: Package Linux x86_64 Tarball and DEB
         run: |
           chmod +x scripts/package-linux.sh
-          VERSION="${GITHUB_REF_NAME:-v0.5.0}"
+          VERSION="${GITHUB_REF_NAME:-v0.5.1}"
           ./scripts/package-linux.sh "$VERSION"
           shasum -a 256 legacyfs-*-linux-x86_64.tar.gz legacyfs_*_amd64.deb
       - name: Upload Linux x86_64 Artifacts
@@ -63,7 +63,7 @@ jobs:
       - name: Package Linux arm64 Tarball and DEB
         run: |
           chmod +x scripts/package-linux.sh
-          VERSION="${GITHUB_REF_NAME:-v0.5.0}"
+          VERSION="${GITHUB_REF_NAME:-v0.5.1}"
           ./scripts/package-linux.sh "$VERSION"
           shasum -a 256 legacyfs-*-linux-arm64.tar.gz legacyfs_*_arm64.deb
       - name: Upload Linux arm64 Artifacts

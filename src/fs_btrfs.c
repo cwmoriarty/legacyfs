@@ -21,6 +21,8 @@
 
 #define BTRFS_FS_TREE_OBJECTID      5ULL
 #define BTRFS_FIRST_FREE_OBJECTID   256ULL
+#define BTRFS_BACKUP_SCAN_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
+#define BTRFS_BACKUP_MAX_CANDIDATES 256U
 
 typedef struct {
     uint64_t logical;
@@ -247,11 +249,165 @@ static int btrfs_root_item_cb(
     return 0;
 }
 
+static int btrfs_getattr(legacyfs_t *fs, uint64_t ino, legacyfs_attr_t *out);
+
+static int btrfs_validate_node(const uint8_t *node, uint32_t nodesize) {
+    if (!node || nodesize < BTRFS_HEADER_SIZE) return 0;
+    uint32_t nritems = lfs_le32(node + 96);
+    uint8_t level = node[100];
+    if (level > 7U || nritems == 0U) return 0;
+
+    size_t data_limit = (size_t)nodesize - BTRFS_HEADER_SIZE;
+    if (level == 0U) {
+        size_t max_items = data_limit / 25U;
+        if (nritems > max_items) return 0;
+        for (uint32_t i = 0; i < nritems; i++) {
+            const uint8_t *it = node + BTRFS_HEADER_SIZE + (size_t)i * 25U;
+            uint32_t data_off = lfs_le32(it + 17);
+            uint32_t data_sz = lfs_le32(it + 21);
+            if (data_off > data_limit || data_limit - data_off < data_sz) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    size_t max_ptrs = data_limit / 33U;
+    return (nritems <= max_ptrs) ? 1 : 0;
+}
+
+static int btrfs_root_node_ok(const legacyfs_t *fs, uint64_t logical) {
+    const btrfs_priv_t *p = (const btrfs_priv_t *)fs->priv;
+    if (logical == 0) return 0;
+    uint8_t *buf = (uint8_t *)malloc(p->nodesize);
+    if (!buf) return 0;
+    int ok = (btrfs_read_logical(fs, logical, p->nodesize, buf) == 0) &&
+             btrfs_validate_node(buf, p->nodesize);
+    free(buf);
+    return ok;
+}
+
+typedef struct {
+    uint64_t logical;
+    uint64_t phys;
+    uint64_t generation;
+    uint8_t level;
+} btrfs_root_cand_t;
+
+static int btrfs_root_cand_cmp(const void *pa, const void *pb) {
+    const btrfs_root_cand_t *a = (const btrfs_root_cand_t *)pa;
+    const btrfs_root_cand_t *b = (const btrfs_root_cand_t *)pb;
+    if (a->generation != b->generation) return (a->generation > b->generation) ? -1 : 1;
+    if (a->level != b->level) return (a->level > b->level) ? -1 : 1;
+    return 0;
+}
+
+static uint64_t btrfs_find_backup_fs_root(legacyfs_t *fs, const uint8_t sb_fsid[16]) {
+    btrfs_priv_t *p = (btrfs_priv_t *)fs->priv;
+    uint64_t scan_limit = fs->part_size;
+    if (scan_limit > BTRFS_BACKUP_SCAN_MAX_BYTES) {
+        scan_limit = BTRFS_BACKUP_SCAN_MAX_BYTES;
+    }
+    if (scan_limit < p->nodesize) return 0;
+
+    const size_t chunk_sz = 65536U;
+    uint8_t *scan_buf = (uint8_t *)malloc(chunk_sz);
+    uint8_t *node_buf = (uint8_t *)malloc(p->nodesize);
+    if (!scan_buf || !node_buf) {
+        free(scan_buf);
+        free(node_buf);
+        return 0;
+    }
+
+    btrfs_root_cand_t cands[BTRFS_BACKUP_MAX_CANDIDATES];
+    size_t cand_count = 0;
+    uint32_t step = p->sectorsize;
+
+    for (uint64_t chunk_off = 0; chunk_off < scan_limit; chunk_off += chunk_sz) {
+        size_t clen = (scan_limit - chunk_off < (uint64_t)chunk_sz)
+            ? (size_t)(scan_limit - chunk_off)
+            : chunk_sz;
+        if (lfs_read_bytes(fs, chunk_off, clen, scan_buf) != 0) continue;
+
+        for (size_t rel = 0; rel + BTRFS_HEADER_SIZE <= clen; rel += step) {
+            uint64_t phys = chunk_off + (uint64_t)rel;
+            if (phys + (uint64_t)p->nodesize > scan_limit) break;
+
+            const uint8_t *hdr = scan_buf + rel;
+            if (memcmp(hdr + 32U, sb_fsid, 16U) != 0) continue;
+            if (lfs_le64(hdr + 88U) != BTRFS_FS_TREE_OBJECTID) continue;
+
+            uint64_t gen = lfs_le64(hdr + 80U);
+            uint64_t bytenr = lfs_le64(hdr + 48U);
+            uint32_t nritems = lfs_le32(hdr + 96U);
+            uint8_t level = hdr[100];
+            if (gen == 0 || bytenr == 0 || nritems == 0 || level > 7U) continue;
+
+            const uint8_t *nb = NULL;
+            if (rel + p->nodesize <= clen) {
+                nb = scan_buf + rel;
+            } else {
+                if (lfs_read_bytes(fs, phys, p->nodesize, node_buf) != 0) continue;
+                nb = node_buf;
+            }
+            if (!btrfs_validate_node(nb, p->nodesize)) continue;
+
+            btrfs_root_cand_t c;
+            c.logical = bytenr;
+            c.phys = phys;
+            c.generation = gen;
+            c.level = level;
+
+            if (cand_count < BTRFS_BACKUP_MAX_CANDIDATES) {
+                cands[cand_count++] = c;
+            } else {
+                size_t min_idx = 0;
+                for (size_t i = 1; i < cand_count; i++) {
+                    if (cands[i].generation < cands[min_idx].generation) {
+                        min_idx = i;
+                    }
+                }
+                if (c.generation > cands[min_idx].generation) {
+                    cands[min_idx] = c;
+                }
+            }
+        }
+    }
+
+    free(scan_buf);
+    free(node_buf);
+
+    if (cand_count == 0) return 0;
+    if (cand_count > 1U) {
+        qsort(cands, cand_count, sizeof(btrfs_root_cand_t), btrfs_root_cand_cmp);
+    }
+
+    uint64_t best_readable = 0;
+    for (size_t i = 0; i < cand_count; i++) {
+        uint64_t mapped_phys = 0;
+        if (btrfs_map_logical(p, cands[i].logical, &mapped_phys, NULL) != 0) {
+            (void)btrfs_add_chunk(p, cands[i].logical, p->nodesize, cands[i].phys);
+        }
+        p->fs_root_logical = cands[i].logical;
+        if (best_readable == 0 && btrfs_root_node_ok(fs, cands[i].logical)) {
+            best_readable = cands[i].logical;
+        }
+        legacyfs_attr_t root_attr;
+        if (btrfs_getattr(fs, p->root_dir_oid, &root_attr) == 0) {
+            return cands[i].logical;
+        }
+    }
+
+    return best_readable;
+}
+
 static int btrfs_mount(legacyfs_t *fs) {
     uint8_t sb[4096];
     int rc = lfs_read_bytes(fs, BTRFS_SUPER_OFFSET, sizeof(sb), sb);
     if (rc != 0) return rc;
     if (memcmp(sb + 64, "_BHRfS_M", 8) != 0) return -EINVAL;
+    uint8_t sb_fsid[16];
+    memcpy(sb_fsid, sb + 32U, 16U);
 
     uint32_t sectorsize = lfs_le32(sb + 144);
     uint32_t nodesize = lfs_le32(sb + 148);
@@ -299,14 +455,23 @@ static int btrfs_mount(legacyfs_t *fs) {
         (void)btrfs_walk_range(fs, chunk_root_logical, 0, &cmin, &cmax, btrfs_chunk_item_cb, NULL);
     }
 
-    /* 3. Resolve FS_TREE (objectid = 5) from ROOT_TREE, or fall back directly to tree_root_logical */
+    /* 3. Resolve FS_TREE (objectid = 5) from ROOT_TREE, with generation-sorted backup root fallback */
     uint64_t fs_root = 0;
     if (p->tree_root_logical != 0) {
         btrfs_key_t rmin = { BTRFS_FS_TREE_OBJECTID, BTRFS_ROOT_ITEM_KEY, 0 };
         btrfs_key_t rmax = { BTRFS_FS_TREE_OBJECTID, BTRFS_ROOT_ITEM_KEY, UINT64_MAX };
         (void)btrfs_walk_range(fs, p->tree_root_logical, 0, &rmin, &rmax, btrfs_root_item_cb, &fs_root);
     }
-    p->fs_root_logical = (fs_root != 0) ? fs_root : p->tree_root_logical;
+    if (fs_root != 0 && btrfs_root_node_ok(fs, fs_root)) {
+        p->fs_root_logical = fs_root;
+    } else {
+        uint64_t backup_root = btrfs_find_backup_fs_root(fs, sb_fsid);
+        if (backup_root != 0) {
+            p->fs_root_logical = backup_root;
+        } else {
+            p->fs_root_logical = (fs_root != 0) ? fs_root : p->tree_root_logical;
+        }
+    }
     if (p->fs_root_logical == 0) {
         free(p->chunks);
         free(p);
