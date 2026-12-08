@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern int lfs_zstd_decompress(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *dst,
+    size_t dst_cap,
+    size_t *out_len
+);
+
 /*
  * Dual-mode corrupted-image fuzzer for legacyfs:
  *   1. Clang LibFuzzer entrypoint when compiled with -DLEGACYFS_LIBFUZZER -fsanitize=fuzzer,address,undefined
@@ -103,6 +111,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             fuzz_walk_t w = { fs, 0, 16 };
             fuzz_exercise_ino(&w, legacyfs_root_ino(fs));
             legacyfs_close(fs);
+        }
+    }
+
+    /* 3. Fuzz RFC 8878 Zstandard decompressor directly (raw + Zstd-magic-prefixed slice) */
+    {
+        uint8_t zout[4096];
+        size_t zgot = 0;
+        size_t zlen = size < 4096U ? size : 4096U;
+        (void)lfs_zstd_decompress(data, zlen, zout, sizeof(zout), &zgot);
+        if (zlen >= 8U) {
+            uint8_t zpref[512];
+            size_t plen = zlen < sizeof(zpref) ? zlen : sizeof(zpref);
+            memcpy(zpref, data, plen);
+            zpref[0] = 0x28U; zpref[1] = 0xb5U; zpref[2] = 0x2fU; zpref[3] = 0xfdU;
+            (void)lfs_zstd_decompress(zpref, plen, zout, sizeof(zout), &zgot);
         }
     }
 

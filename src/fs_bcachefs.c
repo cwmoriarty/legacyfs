@@ -14,7 +14,7 @@
  * - Inodes: KEY_TYPE_inode, KEY_TYPE_inode_v2, KEY_TYPE_inode_v3 (varint decoding)
  * - Directories: KEY_TYPE_dirent (BTREE_ID_dirents)
  * - File data & symlinks: KEY_TYPE_extent (multi-ptr, crc32/64/128, uncompressed /
- *   LZ4 / GZIP decompression) and KEY_TYPE_inline_data
+ *   LZ4 / GZIP / Zstd decompression) and KEY_TYPE_inline_data
  */
 
 #define BCH_SB_OFFSET               4096ULL
@@ -1224,6 +1224,14 @@ static int bch_extent_cb(void *ctx_ptr, const bch_key_t *k) {
         decomp = (uint8_t *)malloc(uncomp_bytes);
         if (!decomp) { free(raw_buf); r->err = -ENOMEM; return 1; }
         rc = bch_decompress_gzip(raw_buf, comp_bytes, decomp, uncomp_bytes);
+        if (rc != 0) { free(decomp); free(raw_buf); r->err = rc; return 1; }
+        plain = decomp;
+        plain_len = uncomp_bytes;
+    } else if (comp_type == BCH_COMP_ZSTD) {
+        decomp = (uint8_t *)calloc(1, uncomp_bytes);
+        if (!decomp) { free(raw_buf); r->err = -ENOMEM; return 1; }
+        size_t out_len = 0U;
+        rc = lfs_zstd_decompress(raw_buf, comp_bytes, decomp, uncomp_bytes, &out_len);
         if (rc != 0) { free(decomp); free(raw_buf); r->err = rc; return 1; }
         plain = decomp;
         plain_len = uncomp_bytes;

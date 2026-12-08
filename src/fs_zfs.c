@@ -7,13 +7,14 @@
  *
  * Supports:
  * - Multi-vdev pools: striped top-level vdevs, mirrored vdevs with failover,
- *   and RAID-Z1 (nparity=1) / RAID-Z2 (nparity=2) with XOR parity reconstruction
+ *   and RAID-Z1 (nparity=1) / RAID-Z2 (nparity=2) with full GF(2^8) P+Q parity
+ *   reconstruction (up to 2 missing or silently corrupted disks)
  * - Vdev label (L0..L3) XDR nvlist metadata ("name", "pool_guid", "guid", "top_guid",
  *   "vdev_tree" including "type", "id", "ashift", "nparity", and "children" nvlist arrays)
  * - Uberblock ring scanning across all member devices (selects highest valid ub_txg)
  * - Block pointers: little- and big-endian, multi-DVA mirror fallback, embedded BPs,
  *   1-level gang blocks, Fletcher-2 / Fletcher-4 / SHA-256 verification
- * - Decompression: uncompressed, LZ4, LZJB, GZIP (zlib), and ZLE
+ * - Decompression: uncompressed, LZ4, LZJB, GZIP (zlib), ZLE, and Zstd (RFC 8878)
  * - Multi-level dnode indirect block trees, MicroZAP, and FatZAP
  * - MOS -> root_dataset -> dsl_dir -> head dsl_dataset -> ZPL objset
  * - Both modern SA (System Attributes + spill block) and legacy znode_phys_t metadata
@@ -543,6 +544,22 @@ static int zfs_decompress_buf(uint8_t comp, const uint8_t *src, size_t psize, ui
     if (comp == 14U) { /* ZLE */
         return zfs_decompress_zle(src, psize, dst, lsize);
     }
+    if (comp == 16U) { /* ZSTD (OpenZFS 8-byte zfs_zstd_header_t + RFC 8878 frame, or raw frame fallback) */
+        memset(dst, 0, lsize);
+        const uint8_t *zsrc = src;
+        size_t zlen = psize;
+        if (psize >= 4U && lfs_le32(src) != 0xFD2FB528U) {
+            if (psize < 8U) return -EIO;
+            uint32_t clen = lfs_be32(src);
+            if (clen == 0U || (size_t)clen > psize - 8U) return -EIO;
+            zsrc = src + 8U;
+            zlen = (size_t)clen;
+        }
+        size_t out_len = 0U;
+        int zrc = lfs_zstd_decompress(zsrc, zlen, dst, lsize, &out_len);
+        if (zrc != 0) return -EIO;
+        return 0;
+    }
     return -ENOTSUP;
 }
 
@@ -711,6 +728,65 @@ static void zfs_raidz_assemble(
     }
 }
 
+/* OpenZFS GF(2^8) arithmetic (poly x^8 + x^4 + x^3 + x^2 + 1 = 0x11d, generator 0x02) */
+static const uint8_t k_zfs_gf_exp[255] = {
+    0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U, 0x80U, 0x1dU, 0x3aU, 0x74U, 0xe8U, 0xcdU, 0x87U, 0x13U, 0x26U,
+    0x4cU, 0x98U, 0x2dU, 0x5aU, 0xb4U, 0x75U, 0xeaU, 0xc9U, 0x8fU, 0x03U, 0x06U, 0x0cU, 0x18U, 0x30U, 0x60U, 0xc0U,
+    0x9dU, 0x27U, 0x4eU, 0x9cU, 0x25U, 0x4aU, 0x94U, 0x35U, 0x6aU, 0xd4U, 0xb5U, 0x77U, 0xeeU, 0xc1U, 0x9fU, 0x23U,
+    0x46U, 0x8cU, 0x05U, 0x0aU, 0x14U, 0x28U, 0x50U, 0xa0U, 0x5dU, 0xbaU, 0x69U, 0xd2U, 0xb9U, 0x6fU, 0xdeU, 0xa1U,
+    0x5fU, 0xbeU, 0x61U, 0xc2U, 0x99U, 0x2fU, 0x5eU, 0xbcU, 0x65U, 0xcaU, 0x89U, 0x0fU, 0x1eU, 0x3cU, 0x78U, 0xf0U,
+    0xfdU, 0xe7U, 0xd3U, 0xbbU, 0x6bU, 0xd6U, 0xb1U, 0x7fU, 0xfeU, 0xe1U, 0xdfU, 0xa3U, 0x5bU, 0xb6U, 0x71U, 0xe2U,
+    0xd9U, 0xafU, 0x43U, 0x86U, 0x11U, 0x22U, 0x44U, 0x88U, 0x0dU, 0x1aU, 0x34U, 0x68U, 0xd0U, 0xbdU, 0x67U, 0xceU,
+    0x81U, 0x1fU, 0x3eU, 0x7cU, 0xf8U, 0xedU, 0xc7U, 0x93U, 0x3bU, 0x76U, 0xecU, 0xc5U, 0x97U, 0x33U, 0x66U, 0xccU,
+    0x85U, 0x17U, 0x2eU, 0x5cU, 0xb8U, 0x6dU, 0xdaU, 0xa9U, 0x4fU, 0x9eU, 0x21U, 0x42U, 0x84U, 0x15U, 0x2aU, 0x54U,
+    0xa8U, 0x4dU, 0x9aU, 0x29U, 0x52U, 0xa4U, 0x55U, 0xaaU, 0x49U, 0x92U, 0x39U, 0x72U, 0xe4U, 0xd5U, 0xb7U, 0x73U,
+    0xe6U, 0xd1U, 0xbfU, 0x63U, 0xc6U, 0x91U, 0x3fU, 0x7eU, 0xfcU, 0xe5U, 0xd7U, 0xb3U, 0x7bU, 0xf6U, 0xf1U, 0xffU,
+    0xe3U, 0xdbU, 0xabU, 0x4bU, 0x96U, 0x31U, 0x62U, 0xc4U, 0x95U, 0x37U, 0x6eU, 0xdcU, 0xa5U, 0x57U, 0xaeU, 0x41U,
+    0x82U, 0x19U, 0x32U, 0x64U, 0xc8U, 0x8dU, 0x07U, 0x0eU, 0x1cU, 0x38U, 0x70U, 0xe0U, 0xddU, 0xa7U, 0x53U, 0xa6U,
+    0x51U, 0xa2U, 0x59U, 0xb2U, 0x79U, 0xf2U, 0xf9U, 0xefU, 0xc3U, 0x9bU, 0x2bU, 0x56U, 0xacU, 0x45U, 0x8aU, 0x09U,
+    0x12U, 0x24U, 0x48U, 0x90U, 0x3dU, 0x7aU, 0xf4U, 0xf5U, 0xf7U, 0xf3U, 0xfbU, 0xebU, 0xcbU, 0x8bU, 0x0bU, 0x16U,
+    0x2cU, 0x58U, 0xb0U, 0x7dU, 0xfaU, 0xe9U, 0xcfU, 0x83U, 0x1bU, 0x36U, 0x6cU, 0xd8U, 0xadU, 0x47U, 0x8eU
+};
+
+static const uint8_t k_zfs_gf_log[256] = {
+    0x00U, 0x00U, 0x01U, 0x19U, 0x02U, 0x32U, 0x1aU, 0xc6U, 0x03U, 0xdfU, 0x33U, 0xeeU, 0x1bU, 0x68U, 0xc7U, 0x4bU,
+    0x04U, 0x64U, 0xe0U, 0x0eU, 0x34U, 0x8dU, 0xefU, 0x81U, 0x1cU, 0xc1U, 0x69U, 0xf8U, 0xc8U, 0x08U, 0x4cU, 0x71U,
+    0x05U, 0x8aU, 0x65U, 0x2fU, 0xe1U, 0x24U, 0x0fU, 0x21U, 0x35U, 0x93U, 0x8eU, 0xdaU, 0xf0U, 0x12U, 0x82U, 0x45U,
+    0x1dU, 0xb5U, 0xc2U, 0x7dU, 0x6aU, 0x27U, 0xf9U, 0xb9U, 0xc9U, 0x9aU, 0x09U, 0x78U, 0x4dU, 0xe4U, 0x72U, 0xa6U,
+    0x06U, 0xbfU, 0x8bU, 0x62U, 0x66U, 0xddU, 0x30U, 0xfdU, 0xe2U, 0x98U, 0x25U, 0xb3U, 0x10U, 0x91U, 0x22U, 0x88U,
+    0x36U, 0xd0U, 0x94U, 0xceU, 0x8fU, 0x96U, 0xdbU, 0xbdU, 0xf1U, 0xd2U, 0x13U, 0x5cU, 0x83U, 0x38U, 0x46U, 0x40U,
+    0x1eU, 0x42U, 0xb6U, 0xa3U, 0xc3U, 0x48U, 0x7eU, 0x6eU, 0x6bU, 0x3aU, 0x28U, 0x54U, 0xfaU, 0x85U, 0xbaU, 0x3dU,
+    0xcaU, 0x5eU, 0x9bU, 0x9fU, 0x0aU, 0x15U, 0x79U, 0x2bU, 0x4eU, 0xd4U, 0xe5U, 0xacU, 0x73U, 0xf3U, 0xa7U, 0x57U,
+    0x07U, 0x70U, 0xc0U, 0xf7U, 0x8cU, 0x80U, 0x63U, 0x0dU, 0x67U, 0x4aU, 0xdeU, 0xedU, 0x31U, 0xc5U, 0xfeU, 0x18U,
+    0xe3U, 0xa5U, 0x99U, 0x77U, 0x26U, 0xb8U, 0xb4U, 0x7cU, 0x11U, 0x44U, 0x92U, 0xd9U, 0x23U, 0x20U, 0x89U, 0x2eU,
+    0x37U, 0x3fU, 0xd1U, 0x5bU, 0x95U, 0xbcU, 0xcfU, 0xcdU, 0x90U, 0x87U, 0x97U, 0xb2U, 0xdcU, 0xfcU, 0xbeU, 0x61U,
+    0xf2U, 0x56U, 0xd3U, 0xabU, 0x14U, 0x2aU, 0x5dU, 0x9eU, 0x84U, 0x3cU, 0x39U, 0x53U, 0x47U, 0x6dU, 0x41U, 0xa2U,
+    0x1fU, 0x2dU, 0x43U, 0xd8U, 0xb7U, 0x7bU, 0xa4U, 0x76U, 0xc4U, 0x17U, 0x49U, 0xecU, 0x7fU, 0x0cU, 0x6fU, 0xf6U,
+    0x6cU, 0xa1U, 0x3bU, 0x52U, 0x29U, 0x9dU, 0x55U, 0xaaU, 0xfbU, 0x60U, 0x86U, 0xb1U, 0xbbU, 0xccU, 0x3eU, 0x5aU,
+    0xcbU, 0x59U, 0x5fU, 0xb0U, 0x9cU, 0xa9U, 0xa0U, 0x51U, 0x0bU, 0xf5U, 0x16U, 0xebU, 0x7aU, 0x75U, 0x2cU, 0xd7U,
+    0x4fU, 0xaeU, 0xd5U, 0xe9U, 0xe6U, 0xe7U, 0xadU, 0xe8U, 0x74U, 0xd6U, 0xf4U, 0xeaU, 0xa8U, 0x50U, 0x58U, 0xafU
+};
+
+static inline uint8_t zfs_gf_mul2(uint8_t x) {
+    return (uint8_t)((x << 1) ^ ((x & 0x80U) ? 0x1dU : 0U));
+}
+
+static inline uint8_t zfs_gf_mul(uint8_t a, uint8_t b) {
+    if (a == 0U || b == 0U) return 0U;
+    return k_zfs_gf_exp[((unsigned)k_zfs_gf_log[a] + (unsigned)k_zfs_gf_log[b]) % 255U];
+}
+
+static inline uint8_t zfs_gf_inv(uint8_t a) {
+    if (a == 0U) return 0U;
+    return k_zfs_gf_exp[(255U - (unsigned)k_zfs_gf_log[a]) % 255U];
+}
+
+static inline uint8_t zfs_gf_pow2(int exp) {
+    int m = exp % 255;
+    if (m < 0) m += 255;
+    return k_zfs_gf_exp[m];
+}
+
 /* Reconstruct single data column `bad_c` using P (col 0) XOR all other data columns */
 static void zfs_raidz_reconstruct_col_p(
     const zfs_raidz_col_t *cols,
@@ -730,6 +806,70 @@ static void zfs_raidz_reconstruct_col_p(
         for (size_t i = 0; i < xlen; i++) {
             out_col[i] ^= cols[c].buf[i];
         }
+    }
+}
+
+/* Reconstruct single data column `bad_c` using Q (col 1) in GF(2^8):
+ * Q = sum_{j=0}^{k-1} 2^{k-1-j} * D_j  ==>  D_x = 2^{-(k-1-x)} * (Q ^ Q_known) */
+static void zfs_raidz_reconstruct_col_q(
+    const zfs_raidz_col_t *cols,
+    size_t acols,
+    size_t nparity,
+    size_t bad_c,
+    uint8_t *out_col
+) {
+    size_t k = acols - nparity;
+    size_t x = bad_c - nparity;
+    uint8_t inv_coeff = zfs_gf_pow2(-(int)(k - 1U - x));
+    size_t blen = cols[bad_c].size;
+
+    for (size_t i = 0; i < blen; i++) {
+        uint8_t q_known = 0U;
+        for (size_t c = nparity; c < acols; c++) {
+            uint8_t d = (c == bad_c || i >= cols[c].size) ? 0U : cols[c].buf[i];
+            q_known = zfs_gf_mul2(q_known) ^ d;
+        }
+        uint8_t q_val = (i < cols[1].size) ? cols[1].buf[i] : 0U;
+        out_col[i] = zfs_gf_mul(q_val ^ q_known, inv_coeff);
+    }
+}
+
+/* Reconstruct two data columns `bad_x < bad_y` simultaneously using P (col 0) and Q (col 1) in GF(2^8):
+ *   P_syn = D_x ^ D_y
+ *   Q_syn = 2^{k-1-x}*D_x ^ 2^{k-1-y}*D_y
+ *   D_y = (2^{k-1-x} ^ 2^{k-1-y})^{-1} * (Q_syn ^ 2^{k-1-x}*P_syn)
+ *   D_x = P_syn ^ D_y */
+static void zfs_raidz_reconstruct_cols_pq(
+    const zfs_raidz_col_t *cols,
+    size_t acols,
+    size_t nparity,
+    size_t bad_x,
+    size_t bad_y,
+    uint8_t *out_x,
+    uint8_t *out_y
+) {
+    size_t k = acols - nparity;
+    size_t x = bad_x - nparity;
+    size_t y = bad_y - nparity;
+    uint8_t coeff_x = zfs_gf_pow2((int)(k - 1U - x));
+    uint8_t coeff_y = zfs_gf_pow2((int)(k - 1U - y));
+    uint8_t inv_a = zfs_gf_inv(coeff_x ^ coeff_y);
+    size_t max_len = cols[bad_x].size > cols[bad_y].size ? cols[bad_x].size : cols[bad_y].size;
+
+    for (size_t i = 0; i < max_len; i++) {
+        uint8_t p_known = 0U;
+        uint8_t q_known = 0U;
+        for (size_t c = nparity; c < acols; c++) {
+            uint8_t d = (c == bad_x || c == bad_y || i >= cols[c].size) ? 0U : cols[c].buf[i];
+            p_known ^= d;
+            q_known = zfs_gf_mul2(q_known) ^ d;
+        }
+        uint8_t p_syn = ((i < cols[0].size) ? cols[0].buf[i] : 0U) ^ p_known;
+        uint8_t q_syn = ((i < cols[1].size) ? cols[1].buf[i] : 0U) ^ q_known;
+        uint8_t dy = zfs_gf_mul(q_syn ^ zfs_gf_mul(coeff_x, p_syn), inv_a);
+        uint8_t dx = p_syn ^ dy;
+        if (i < cols[bad_x].size) out_x[i] = dx;
+        if (i < cols[bad_y].size) out_y[i] = dy;
     }
 }
 
@@ -840,7 +980,7 @@ static int zfs_read_vdev_raw(
         }
 
         size_t missing_data = 0;
-        size_t missing_col = 0;
+        size_t missing_cols[2] = { 0, 0 };
         for (size_t c = 0; c < acols; c++) {
             int dev = (cols[c].devidx < ZFS_MAX_CHILDREN) ? tv->child_dev[cols[c].devidx] : -1;
             if (dev >= 0 && cols[c].offset <= UINT64_MAX - ZFS_VDEV_HEADER_SIZE) {
@@ -850,8 +990,10 @@ static int zfs_read_vdev_raw(
                 }
             }
             if (!cols[c].read_ok && c >= nparity) {
+                if (missing_data < 2U) {
+                    missing_cols[missing_data] = c;
+                }
                 missing_data++;
-                missing_col = c;
             }
         }
 
@@ -860,7 +1002,7 @@ static int zfs_read_vdev_raw(
             zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
             rc = check_cksum ? zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) : 0;
 
-            /* If direct read failed checksum, try single-column P-parity reconstruction for each data col */
+            /* Silent-corruption recovery: try 1-col P, then 1-col Q, then 2-col P+Q */
             if (rc != 0 && check_cksum && cols[0].read_ok) {
                 for (size_t bad_c = nparity; bad_c < acols; bad_c++) {
                     uint8_t *orig = cols[bad_c].buf;
@@ -877,10 +1019,99 @@ static int zfs_read_vdev_raw(
                     }
                 }
             }
-        } else if (missing_data == 1U && cols[0].read_ok) {
-            /* Single missing data column: reconstruct via P XOR parity */
-            zfs_raidz_reconstruct_col_p(cols, acols, nparity, missing_col, cols[missing_col].buf);
-            cols[missing_col].read_ok = 1;
+            if (rc != 0 && rc != -ENOMEM && check_cksum && nparity >= 2U && cols[1].read_ok) {
+                for (size_t bad_c = nparity; bad_c < acols; bad_c++) {
+                    uint8_t *orig = cols[bad_c].buf;
+                    uint8_t *rec = (uint8_t *)malloc(cols[bad_c].size);
+                    if (!rec) { rc = -ENOMEM; break; }
+                    zfs_raidz_reconstruct_col_q(cols, acols, nparity, bad_c, rec);
+                    cols[bad_c].buf = rec;
+                    zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
+                    cols[bad_c].buf = orig;
+                    free(rec);
+                    if (zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) == 0) {
+                        rc = 0;
+                        break;
+                    }
+                }
+            }
+            if (rc != 0 && rc != -ENOMEM && check_cksum && nparity >= 2U && cols[0].read_ok && cols[1].read_ok) {
+                for (size_t bx = nparity; bx < acols && rc != 0 && rc != -ENOMEM; bx++) {
+                    for (size_t by = bx + 1U; by < acols; by++) {
+                        uint8_t *orig_x = cols[bx].buf;
+                        uint8_t *orig_y = cols[by].buf;
+                        uint8_t *rec_x = (uint8_t *)malloc(cols[bx].size);
+                        uint8_t *rec_y = (uint8_t *)malloc(cols[by].size);
+                        if (!rec_x || !rec_y) {
+                            free(rec_x);
+                            free(rec_y);
+                            rc = -ENOMEM;
+                            break;
+                        }
+                        zfs_raidz_reconstruct_cols_pq(cols, acols, nparity, bx, by, rec_x, rec_y);
+                        cols[bx].buf = rec_x;
+                        cols[by].buf = rec_y;
+                        zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
+                        cols[bx].buf = orig_x;
+                        cols[by].buf = orig_y;
+                        free(rec_x);
+                        free(rec_y);
+                        if (zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) == 0) {
+                            rc = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (missing_data == 1U) {
+            size_t bad_c = missing_cols[0];
+            /* Path 1: 1 missing data column + P available */
+            if (cols[0].read_ok) {
+                zfs_raidz_reconstruct_col_p(cols, acols, nparity, bad_c, cols[bad_c].buf);
+                zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
+                rc = check_cksum ? zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) : 0;
+            }
+            /* Path 2: 1 missing data column + P missing (or corrupt) + Q available */
+            if (rc != 0 && nparity >= 2U && cols[1].read_ok) {
+                zfs_raidz_reconstruct_col_q(cols, acols, nparity, bad_c, cols[bad_c].buf);
+                zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
+                rc = check_cksum ? zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) : 0;
+            }
+            /* Path 2b: 1 missing data column + 1 silently corrupted data column + P & Q available */
+            if (rc != 0 && check_cksum && nparity >= 2U && cols[0].read_ok && cols[1].read_ok) {
+                for (size_t other = nparity; other < acols; other++) {
+                    if (other == bad_c) continue;
+                    size_t bx = bad_c < other ? bad_c : other;
+                    size_t by = bad_c < other ? other : bad_c;
+                    uint8_t *orig_x = cols[bx].buf;
+                    uint8_t *orig_y = cols[by].buf;
+                    uint8_t *rec_x = (uint8_t *)malloc(cols[bx].size);
+                    uint8_t *rec_y = (uint8_t *)malloc(cols[by].size);
+                    if (!rec_x || !rec_y) {
+                        free(rec_x);
+                        free(rec_y);
+                        rc = -ENOMEM;
+                        break;
+                    }
+                    zfs_raidz_reconstruct_cols_pq(cols, acols, nparity, bx, by, rec_x, rec_y);
+                    cols[bx].buf = rec_x;
+                    cols[by].buf = rec_y;
+                    zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
+                    cols[bx].buf = orig_x;
+                    cols[by].buf = orig_y;
+                    free(rec_x);
+                    free(rec_y);
+                    if (zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) == 0) {
+                        rc = 0;
+                        break;
+                    }
+                }
+            }
+        } else if (missing_data == 2U && nparity >= 2U && cols[0].read_ok && cols[1].read_ok) {
+            /* Path 3: 2 missing data columns simultaneously + both P and Q available */
+            size_t bx = missing_cols[0];
+            size_t by = missing_cols[1];
+            zfs_raidz_reconstruct_cols_pq(cols, acols, nparity, bx, by, cols[bx].buf, cols[by].buf);
             zfs_raidz_assemble(cols, acols, nparity, out_pbuf, psize);
             rc = check_cksum ? zfs_verify_cksum(out_pbuf, psize, cksum_alg, bp_is_le, expected_ck) : 0;
         }
