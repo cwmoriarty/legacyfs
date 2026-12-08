@@ -562,7 +562,13 @@ static int btrfs_extent_cb(
     size_t copy_len = (size_t)(ov_end - ov_start);
 
     if (comp == 0) {
-        uint64_t logical_pos = disk_bytenr + inner_off + (ov_start - ext_file_off);
+        uint64_t rel = ov_start - ext_file_off;
+        if (inner_off > UINT64_MAX - disk_bytenr ||
+            rel > UINT64_MAX - (disk_bytenr + inner_off)) {
+            r->err = -EIO;
+            return 1;
+        }
+        uint64_t logical_pos = disk_bytenr + inner_off + rel;
         int rc = btrfs_read_logical(fs, logical_pos, copy_len, r->dst + (ov_start - r->req_off));
         if (rc != 0) {
             r->err = rc;
@@ -572,7 +578,8 @@ static int btrfs_extent_cb(
     }
 
     if (comp == 1) { /* ZLIB regular extent */
-        if (disk_num_bytes == 0 || disk_num_bytes > (4ULL << 20) || ram_bytes > (16ULL << 20)) {
+        if (disk_num_bytes == 0 || disk_num_bytes > (4ULL << 20) ||
+            ram_bytes == 0 || ram_bytes > (16ULL << 20)) {
             r->err = -EIO;
             return 1;
         }
@@ -587,10 +594,13 @@ static int btrfs_extent_cb(
         int rc = btrfs_read_logical(fs, disk_bytenr, (size_t)disk_num_bytes, cbuf);
         if (rc == 0) {
             uLongf dlen = (uLongf)ram_bytes;
+            uint64_t rel = ov_start - ext_file_off;
             if (uncompress(ubuf, &dlen, cbuf, (uLong)disk_num_bytes) == Z_OK &&
-                inner_off + (ov_start - ext_file_off) + copy_len <= dlen) {
+                inner_off <= (uint64_t)dlen &&
+                rel <= (uint64_t)dlen - inner_off &&
+                (uint64_t)copy_len <= (uint64_t)dlen - inner_off - rel) {
                 memcpy(r->dst + (ov_start - r->req_off),
-                       ubuf + inner_off + (ov_start - ext_file_off),
+                       ubuf + inner_off + rel,
                        copy_len);
             } else {
                 r->err = -EIO;

@@ -965,6 +965,7 @@ static void test_btrfs(void) {
     put_le64(ext1 + 37, 0);
     put_le64(ext1 + 45, strlen(msg));
     BTRFS_ADD_ITEM(4, 257ULL, 108U, 0ULL, ext1, sizeof(ext1));
+    uint32_t ext1_off = cur;
 
     /* 5: (258, INODE_ITEM, 0) symlink */
     btrfs_put_inode(ino_buf, S_IFLNK | 0777, strlen(lnk));
@@ -980,6 +981,29 @@ static void test_btrfs(void) {
     #undef BTRFS_ADD_ITEM
 
     verify_file_and_link(&img, LEGACYFS_KIND_BTRFS, "/snap.txt", msg, "/b.lnk", lnk);
+
+    /* Regression: Btrfs ZLIB extent inner_off 64-bit integer overflow must fail with -EIO */
+    {
+        uint8_t *ext_on_disk = ft + 101U + ext1_off;
+        put_le64(ext_on_disk + 37, UINT64_MAX - 8ULL);
+        legacyfs_t *fs = NULL;
+        assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BTRFS, &fs) == 0);
+        uint64_t fino = 0;
+        assert(legacyfs_lookup_path(fs, "/snap.txt", &fino) == 0);
+        char rbuf[128];
+        size_t got = 0;
+        assert(legacyfs_read(fs, fino, 0, strlen(msg), rbuf, &got) == -EIO);
+        legacyfs_close(fs);
+
+        /* Regression: Btrfs ZLIB extent ram_bytes == 0 must fail with -EIO before malloc */
+        put_le64(ext_on_disk + 37, 0ULL);
+        put_le64(ext_on_disk + 8, 0ULL);
+        assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BTRFS, &fs) == 0);
+        assert(legacyfs_lookup_path(fs, "/snap.txt", &fino) == 0);
+        assert(legacyfs_read(fs, fino, 0, strlen(msg), rbuf, &got) == -EIO);
+        legacyfs_close(fs);
+    }
+
     free(img.data);
 }
 

@@ -30,7 +30,7 @@ sudo mount -t zfs /dev/sdd1 /mnt/tank -o ro,uid=1000
 ## Common Commands
 
 ```bash
-# Identify any disk image or partition (37+ formats)
+# Identify any disk image or partition (37 formats)
 legacyfs probe disk.img
 legacyfs probe --json disk.img
 
@@ -51,11 +51,11 @@ fuse-zfs disk1.img,disk2.img,disk3.img /mnt/tank
 ## Supported Formats
 
 ### Read-Only Mount & Extract (16 Formats)
-- **Modern Linux & Pools:** `Bcachefs`, `F2FS`, `OpenZFS` (single-disk, multi-vdev stripe, mirror failover, RAID-Z1/Z2 with XOR parity recovery), `Btrfs`, `XFS`
+- **Modern Linux & Pools:** `Bcachefs`, `F2FS`, `OpenZFS` (single-disk, multi-vdev stripe, mirror failover, RAID-Z1/Z2 with single-parity XOR recovery for 1 missing disk), `Btrfs`, `XFS`
 - **Archival & Unix:** `ReiserFS` (3.5/3.6), `UFS/UFS2`, `JFS`, `Minix` (v1–v3), `SysV`
 - **Optical & Embedded:** `UDF` (1.02–2.60), `ISO9660` (Rock Ridge), `SquashFS` (4.0), `EROFS`, `CramFS`, `ROMFS`
 
-### Superblock & Container Identification (37+ Formats Total)
+### Superblock & Container Identification (37 Formats Total)
 In addition to the 16 mountable formats above, `legacyfs probe` identifies:
 `Reiser4`, `NILFS2`, `GFS2`, `OCFS2`, `BeFS`, `HPFS`, `Amiga AFFS`, `Classic Mac HFS`, `VMware VMFS`, `Microsoft ReFS`, `Wii WBFS`, `Xbox FATX`, `QNX4`, `QNX6`, `JFFS2`, `UBIFS`, `LUKS1`, `LUKS2`, `LVM2`, `Linux MD RAID`, and `Linux Swap`.
 
@@ -71,7 +71,7 @@ sudo make install PREFIX=/usr/local
 
 ## Used By
 
-- **[Montserrat](https://github.com/cwmoriarty/montserrat):** Powers superblock identification (37+ formats) and read-only mounting on macOS.
+- **[Montserrat](https://github.com/cwmoriarty/montserrat):** Powers superblock identification (37 formats) and read-only mounting on macOS.
 - **[TestDisk-NG](https://github.com/cwmoriarty/TestDisk-NG):** Powers `[P] List Files` and `[C] Copy` recovery across all 16 formats.
 
 ## License
