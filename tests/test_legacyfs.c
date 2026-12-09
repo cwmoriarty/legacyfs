@@ -1620,8 +1620,9 @@ static void zfs_make_bp(
                     ((uint64_t)level << 56) |
                     (1ULL << 63);          /* little-endian */
     put_le64(bp + 48, prop);
-    put_le64(bp + 72, txg);
-    put_le64(bp + 80, 1ULL);
+    put_le64(bp + 72, 0ULL);  /* blk_phys_birth (0 when equal to logical birth) */
+    put_le64(bp + 80, txg);   /* blk_birth_word[1] (logical birth) */
+    put_le64(bp + 88, 1ULL);  /* blk_fill */
     zfs_fletcher4_fill(phys_blk, psize, bp);
 }
 
@@ -1920,6 +1921,36 @@ static uint64_t bch_make_ptr(uint64_t byte_off, uint8_t dev) {
     return 1ULL | (((byte_off >> 9) & ((1ULL << 44) - 1ULL)) << 4) | ((uint64_t)dev << 48);
 }
 
+/* Linux fs/bcachefs/extents_format.h CRC entry encoders */
+static uint64_t bch_make_crc32(uint32_t comp_sec, uint32_t uncomp_sec, uint32_t slice_off_sec, uint8_t csum_type, uint8_t comp_type) {
+    return (1ULL << 1) |
+           (((uint64_t)(comp_sec - 1U) & 0x7FULL) << 2) |
+           (((uint64_t)(uncomp_sec - 1U) & 0x7FULL) << 9) |
+           (((uint64_t)slice_off_sec & 0x7FULL) << 16) |
+           (((uint64_t)csum_type & 0xFULL) << 24) |
+           (((uint64_t)comp_type & 0xFULL) << 28);
+}
+
+static uint64_t bch_make_crc64_w0(uint32_t comp_sec, uint32_t uncomp_sec, uint32_t slice_off_sec, uint16_t nonce, uint8_t csum_type, uint8_t comp_type) {
+    return (1ULL << 2) |
+           (((uint64_t)(comp_sec - 1U) & 0x1FFULL) << 3) |
+           (((uint64_t)(uncomp_sec - 1U) & 0x1FFULL) << 12) |
+           (((uint64_t)slice_off_sec & 0x1FFULL) << 21) |
+           (((uint64_t)nonce & 0x3FFULL) << 30) |
+           (((uint64_t)csum_type & 0xFULL) << 40) |
+           (((uint64_t)comp_type & 0xFULL) << 44);
+}
+
+static uint64_t bch_make_crc128_w0(uint32_t comp_sec, uint32_t uncomp_sec, uint32_t slice_off_sec, uint16_t nonce, uint8_t csum_type, uint8_t comp_type) {
+    return (1ULL << 3) |
+           (((uint64_t)(comp_sec - 1U) & 0x1FFFULL) << 4) |
+           (((uint64_t)(uncomp_sec - 1U) & 0x1FFFULL) << 17) |
+           (((uint64_t)slice_off_sec & 0x1FFFULL) << 30) |
+           (((uint64_t)nonce & 0x1FFFULL) << 43) |
+           (((uint64_t)csum_type & 0xFULL) << 56) |
+           (((uint64_t)comp_type & 0xFULL) << 60);
+}
+
 static void test_bcachefs(void) {
     const size_t sz = 64U * 1024U;
     mem_img_t img = { (uint8_t *)calloc(1, sz), sz };
@@ -2119,9 +2150,9 @@ static void test_bcachefs(void) {
     epos += bch_write_bkey_i(ext_leaf + 160U + epos, 17U /* inline_data */, 4098ULL, 1ULL, 1U, inline_msg, strlen(inline_msg));
     epos += bch_write_bkey_i(ext_leaf + 160U + epos, 17U /* inline_data */, 4099ULL, 1ULL, 1U, lnk_target, strlen(lnk_target));
 
-    /* Extent for 4100 (/sub/data.bin): crc32 entry (LZ4=3, comp=1 sec, uncomp=8 sec) + ptr to 0x7000 */
+    /* Extent for 4100 (/sub/data.bin): Linux extents_format.h crc32 entry (LZ4=3, comp=1 sec, uncomp=8 sec) + ptr to 0x7000 */
     uint8_t ext_val[16];
-    uint64_t crc32_entry = (1ULL << 1) | (3ULL << 9) | (0ULL << 16) | (7ULL << 23);
+    uint64_t crc32_entry = bch_make_crc32(1U, 8U, 0U, 1U /* crc32c */, 3U /* LZ4 */);
     put_le64(ext_val + 0U, crc32_entry);
     put_le64(ext_val + 8U, bch_make_ptr(0x7000ULL, 0U));
     epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U /* extent */, 4100ULL, 8ULL, 8U, ext_val, sizeof(ext_val));
@@ -2360,30 +2391,28 @@ static void test_bcachefs_spec_fixes(void) {
     put_le64(ext_leaf + 136U, 24ULL);
     size_t epos = 0;
 
-    /* 4101 (crc64.txt): extent covering [0, 16) sectors with crc64 (comp=0, comp_sz=2 sec, uncomp_sz=2 sec, offset=1 sec) */
+    /* 4101 (crc64.txt): extent covering [0, 16) sectors with Linux extents_format.h crc64
+     * (comp=0, comp_sz=2 sec, uncomp_sz=2 sec, offset=1 sec, nonce=0x155, csum_type=2) */
     {
         uint8_t ev[24];
         memset(ev, 0, sizeof(ev));
-        /* tag=2 (bit 2), comp_type=0 (shift 10), comp_size=1 (+1=2 sec, shift 17),
-         * uncomp_size=1 (+1=2 sec, shift 26), slice_off=1 (shift 35) */
-        uint64_t crc64_w0 = (1ULL << 2) | (1ULL << 17) | (1ULL << 26) | (1ULL << 35);
+        uint64_t crc64_w0 = bch_make_crc64_w0(2U, 2U, 1U, 0x155U, 2U, 0U);
         put_le64(ev + 0U, crc64_w0);
         put_le64(ev + 8U, 0ULL);
         put_le64(ev + 16U, bch_make_ptr(0x10000ULL, 0U));
         epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4101ULL, 16ULL, 16U, ev, sizeof(ev));
     }
 
-    /* 4102 (crc128.txt): extent covering [0, 8) sectors with crc128 (comp=0, comp_sz=2 sec, uncomp_sz=2 sec, offset=1 sec, live=1 sec) */
+    /* 4102 (crc128.txt): extent covering [0, 8) sectors with Linux extents_format.h crc128 (24 bytes = 3 u64s!)
+     * (comp=0, comp_sz=2 sec, uncomp_sz=2 sec, offset=1 sec, nonce=0xAAA, csum_type=3) */
     {
-        uint8_t ev[40];
+        uint8_t ev[32];
         memset(ev, 0, sizeof(ev));
-        /* tag=3 (bit 3), comp_size=1 (+1=2 sec, shift 11), uncomp_size=1 (+1=2 sec, shift 24),
-         * slice_off=1 (shift 37), live_size=0 (+1=1 sec, shift 50) */
-        uint64_t crc128_w0 = (1ULL << 3) | (1ULL << 11) | (1ULL << 24) | (1ULL << 37);
-        uint64_t crc128_w1 = 0ULL; /* comp_type = 0 at shift 13 */
+        uint64_t crc128_w0 = bch_make_crc128_w0(2U, 2U, 1U, 0xAAAU, 3U, 0U);
         put_le64(ev + 0U, crc128_w0);
-        put_le64(ev + 8U, crc128_w1);
-        put_le64(ev + 32U, bch_make_ptr(0x12000ULL, 0U));
+        put_le64(ev + 8U, 0ULL);  /* csum.lo */
+        put_le64(ev + 16U, 0ULL); /* csum.hi */
+        put_le64(ev + 24U, bch_make_ptr(0x12000ULL, 0U));
         epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4102ULL, 8ULL, 8U, ev, sizeof(ev));
     }
 
@@ -2946,38 +2975,42 @@ static void test_zfs_multivdev(void) {
     }
 }
 
+/* Shared real `zstd -3 --check` test payload (520 bytes -> 300 bytes) */
+static const char k_shared_zstd_msg[] =
+    "OpenZFS ZSTD (comp=16) and Bcachefs BCH_COMP_ZSTD (comp=4) end-to-end test payload!\n"
+    "Repeating patterns trigger LZ77 sequences, repeat offsets, FSE tables, and Huffman literals.\n"
+    "OpenZFS ZSTD (comp=16) and Bcachefs BCH_COMP_ZSTD (comp=4) end-to-end test payload!\n"
+    "0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz --- 0123456789\n"
+    "Repeating patterns trigger LZ77 sequences, repeat offsets, FSE tables, and Huffman literals.\n"
+    "Final verification line for RFC 8878 Zstandard decompression with xxHash-64 checksum.\n";
+
+static const uint8_t k_shared_zstd_vec[300] = {
+    0x28U, 0xb5U, 0x2fU, 0xfdU, 0x04U, 0x58U, 0xfdU, 0x08U, 0x00U, 0x76U, 0xd3U, 0x41U, 0x27U, 0xe0U, 0xecU, 0x3aU,
+    0x07U, 0x9fU, 0x98U, 0x65U, 0xf5U, 0xdbU, 0xcfU, 0x63U, 0x51U, 0x0bU, 0x3bU, 0xc9U, 0xd9U, 0x0dU, 0x76U, 0xe3U,
+    0xc1U, 0x03U, 0x3bU, 0xe6U, 0x0dU, 0x45U, 0xd0U, 0x81U, 0xc6U, 0xaaU, 0x7cU, 0x05U, 0x00U, 0xe4U, 0x44U, 0x8cU,
+    0xd1U, 0x30U, 0xc1U, 0x21U, 0x36U, 0x00U, 0x33U, 0x00U, 0x3eU, 0x00U, 0xdcU, 0x5fU, 0x67U, 0x16U, 0x00U, 0x91U,
+    0x69U, 0x37U, 0xe2U, 0xefU, 0xd7U, 0xf6U, 0x7dU, 0x9cU, 0x2dU, 0xd1U, 0x2bU, 0xc5U, 0xd9U, 0x67U, 0x40U, 0x36U,
+    0x18U, 0xcbU, 0xa5U, 0xdaU, 0x5cU, 0x95U, 0xe4U, 0x56U, 0x6bU, 0x0eU, 0x32U, 0x94U, 0x3cU, 0x4eU, 0x3eU, 0x23U,
+    0xf2U, 0x38U, 0xf8U, 0x3cU, 0x0aU, 0x03U, 0x3eU, 0xd1U, 0x60U, 0xd9U, 0x31U, 0x2bU, 0x9bU, 0xfdU, 0x5dU, 0x02U,
+    0x0bU, 0x87U, 0xedU, 0xb8U, 0xf6U, 0x95U, 0xddU, 0x27U, 0x7bU, 0x9aU, 0xf6U, 0xb9U, 0x1aU, 0xb6U, 0x3bU, 0x0eU,
+    0xdfU, 0x53U, 0x30U, 0xebU, 0x0dU, 0x7bU, 0xdbU, 0x6aU, 0x1aU, 0x7dU, 0x7dU, 0xc3U, 0x36U, 0x9cU, 0xfdU, 0xf1U,
+    0xb4U, 0xfdU, 0x34U, 0x65U, 0x95U, 0xd7U, 0xdeU, 0x36U, 0x59U, 0xefU, 0xedU, 0xacU, 0x7dU, 0x2fU, 0x7fU, 0xdfU,
+    0xa6U, 0xbcU, 0x01U, 0xb5U, 0x41U, 0xefU, 0x78U, 0x4aU, 0xebU, 0x92U, 0x24U, 0xbdU, 0x62U, 0x24U, 0x0aU, 0x81U,
+    0x3eU, 0xd7U, 0x56U, 0xcfU, 0x47U, 0xa7U, 0xd7U, 0x75U, 0x28U, 0x24U, 0xb7U, 0x69U, 0x1dU, 0x21U, 0x87U, 0x9fU,
+    0x4dU, 0x48U, 0x44U, 0x40U, 0x3cU, 0x68U, 0xb0U, 0x8cU, 0x03U, 0xe6U, 0xd2U, 0x60U, 0xa9U, 0x30U, 0x2cU, 0x28U,
+    0x5cU, 0x09U, 0x16U, 0x65U, 0x52U, 0x49U, 0x10U, 0x6eU, 0x40U, 0x4dU, 0x91U, 0x02U, 0x08U, 0xc1U, 0xc0U, 0x43U,
+    0x20U, 0x0bU, 0x87U, 0xf7U, 0xb1U, 0x1dU, 0xd8U, 0x1cU, 0x3cU, 0x24U, 0x22U, 0x71U, 0x96U, 0x2fU, 0x91U, 0xe8U,
+    0xdcU, 0x95U, 0xa1U, 0x4fU, 0x2aU, 0xadU, 0xedU, 0xfaU, 0x79U, 0x14U, 0x76U, 0x7cU, 0xacU, 0x1cU, 0x27U, 0x5fU,
+    0x9bU, 0x9dU, 0x9aU, 0x28U, 0xeaU, 0x95U, 0x95U, 0x79U, 0xa5U, 0xdaU, 0x7bU, 0xcaU, 0xeeU, 0x93U, 0xcaU, 0xcbU,
+    0x50U, 0x6aU, 0x32U, 0x06U, 0x00U, 0x4bU, 0xb0U, 0x13U, 0x0aU, 0x24U, 0x36U, 0x23U, 0x68U, 0x36U, 0xf6U, 0xc1U,
+    0xb4U, 0x8bU, 0x38U, 0x25U, 0x62U, 0x91U, 0xa1U, 0xcaU, 0x84U, 0x70U, 0x18U, 0x7eU
+};
+
 /* 19. Self-contained RFC 8878 Zstd decompression (direct + OpenZFS comp=16 + Bcachefs BCH_COMP_ZSTD) */
 static void test_zstd_decompression(void) {
-    static const char k_zstd_msg[] =
-        "OpenZFS ZSTD (comp=16) and Bcachefs BCH_COMP_ZSTD (comp=4) end-to-end test payload!\n"
-        "Repeating patterns trigger LZ77 sequences, repeat offsets, FSE tables, and Huffman literals.\n"
-        "OpenZFS ZSTD (comp=16) and Bcachefs BCH_COMP_ZSTD (comp=4) end-to-end test payload!\n"
-        "0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz --- 0123456789\n"
-        "Repeating patterns trigger LZ77 sequences, repeat offsets, FSE tables, and Huffman literals.\n"
-        "Final verification line for RFC 8878 Zstandard decompression with xxHash-64 checksum.\n";
-
-    /* Real `zstd -3 --check` output for k_zstd_msg (520 bytes -> 300 bytes) */
-    static const uint8_t k_zstd_vec_comp[300] = {
-        0x28U, 0xb5U, 0x2fU, 0xfdU, 0x04U, 0x58U, 0xfdU, 0x08U, 0x00U, 0x76U, 0xd3U, 0x41U, 0x27U, 0xe0U, 0xecU, 0x3aU,
-        0x07U, 0x9fU, 0x98U, 0x65U, 0xf5U, 0xdbU, 0xcfU, 0x63U, 0x51U, 0x0bU, 0x3bU, 0xc9U, 0xd9U, 0x0dU, 0x76U, 0xe3U,
-        0xc1U, 0x03U, 0x3bU, 0xe6U, 0x0dU, 0x45U, 0xd0U, 0x81U, 0xc6U, 0xaaU, 0x7cU, 0x05U, 0x00U, 0xe4U, 0x44U, 0x8cU,
-        0xd1U, 0x30U, 0xc1U, 0x21U, 0x36U, 0x00U, 0x33U, 0x00U, 0x3eU, 0x00U, 0xdcU, 0x5fU, 0x67U, 0x16U, 0x00U, 0x91U,
-        0x69U, 0x37U, 0xe2U, 0xefU, 0xd7U, 0xf6U, 0x7dU, 0x9cU, 0x2dU, 0xd1U, 0x2bU, 0xc5U, 0xd9U, 0x67U, 0x40U, 0x36U,
-        0x18U, 0xcbU, 0xa5U, 0xdaU, 0x5cU, 0x95U, 0xe4U, 0x56U, 0x6bU, 0x0eU, 0x32U, 0x94U, 0x3cU, 0x4eU, 0x3eU, 0x23U,
-        0xf2U, 0x38U, 0xf8U, 0x3cU, 0x0aU, 0x03U, 0x3eU, 0xd1U, 0x60U, 0xd9U, 0x31U, 0x2bU, 0x9bU, 0xfdU, 0x5dU, 0x02U,
-        0x0bU, 0x87U, 0xedU, 0xb8U, 0xf6U, 0x95U, 0xddU, 0x27U, 0x7bU, 0x9aU, 0xf6U, 0xb9U, 0x1aU, 0xb6U, 0x3bU, 0x0eU,
-        0xdfU, 0x53U, 0x30U, 0xebU, 0x0dU, 0x7bU, 0xdbU, 0x6aU, 0x1aU, 0x7dU, 0x7dU, 0xc3U, 0x36U, 0x9cU, 0xfdU, 0xf1U,
-        0xb4U, 0xfdU, 0x34U, 0x65U, 0x95U, 0xd7U, 0xdeU, 0x36U, 0x59U, 0xefU, 0xedU, 0xacU, 0x7dU, 0x2fU, 0x7fU, 0xdfU,
-        0xa6U, 0xbcU, 0x01U, 0xb5U, 0x41U, 0xefU, 0x78U, 0x4aU, 0xebU, 0x92U, 0x24U, 0xbdU, 0x62U, 0x24U, 0x0aU, 0x81U,
-        0x3eU, 0xd7U, 0x56U, 0xcfU, 0x47U, 0xa7U, 0xd7U, 0x75U, 0x28U, 0x24U, 0xb7U, 0x69U, 0x1dU, 0x21U, 0x87U, 0x9fU,
-        0x4dU, 0x48U, 0x44U, 0x40U, 0x3cU, 0x68U, 0xb0U, 0x8cU, 0x03U, 0xe6U, 0xd2U, 0x60U, 0xa9U, 0x30U, 0x2cU, 0x28U,
-        0x5cU, 0x09U, 0x16U, 0x65U, 0x52U, 0x49U, 0x10U, 0x6eU, 0x40U, 0x4dU, 0x91U, 0x02U, 0x08U, 0xc1U, 0xc0U, 0x43U,
-        0x20U, 0x0bU, 0x87U, 0xf7U, 0xb1U, 0x1dU, 0xd8U, 0x1cU, 0x3cU, 0x24U, 0x22U, 0x71U, 0x96U, 0x2fU, 0x91U, 0xe8U,
-        0xdcU, 0x95U, 0xa1U, 0x4fU, 0x2aU, 0xadU, 0xedU, 0xfaU, 0x79U, 0x14U, 0x76U, 0x7cU, 0xacU, 0x1cU, 0x27U, 0x5fU,
-        0x9bU, 0x9dU, 0x9aU, 0x28U, 0xeaU, 0x95U, 0x95U, 0x79U, 0xa5U, 0xdaU, 0x7bU, 0xcaU, 0xeeU, 0x93U, 0xcaU, 0xcbU,
-        0x50U, 0x6aU, 0x32U, 0x06U, 0x00U, 0x4bU, 0xb0U, 0x13U, 0x0aU, 0x24U, 0x36U, 0x23U, 0x68U, 0x36U, 0xf6U, 0xc1U,
-        0xb4U, 0x8bU, 0x38U, 0x25U, 0x62U, 0x91U, 0xa1U, 0xcaU, 0x84U, 0x70U, 0x18U, 0x7eU
-    };
+    const char *k_zstd_msg = k_shared_zstd_msg;
+    const uint8_t *k_zstd_vec_comp = k_shared_zstd_vec;
+    const size_t k_zstd_vec_comp_sz = sizeof(k_shared_zstd_vec);
     /* Real `zstd -3 --check` output for 256 x 'Z' (RLE block) */
     static const uint8_t k_zstd_vec_rle[22] = {
         0x28U, 0xb5U, 0x2fU, 0xfdU, 0x04U, 0x58U, 0x4dU, 0x00U, 0x00U, 0x10U, 0x5aU, 0x5aU, 0x01U, 0x00U, 0x7bU, 0x0aU,
@@ -2999,7 +3032,7 @@ static void test_zstd_decompression(void) {
         uint8_t out[1024];
         size_t got = 0;
 
-        assert(lfs_zstd_decompress(k_zstd_vec_comp, sizeof(k_zstd_vec_comp), out, sizeof(out), &got) == 0);
+        assert(lfs_zstd_decompress(k_zstd_vec_comp, k_zstd_vec_comp_sz, out, sizeof(out), &got) == 0);
         assert(got == strlen(k_zstd_msg) && memcmp(out, k_zstd_msg, got) == 0);
 
         assert(lfs_zstd_decompress(k_zstd_vec_rle, sizeof(k_zstd_vec_rle), out, sizeof(out), &got) == 0);
@@ -3019,10 +3052,41 @@ static void test_zstd_decompression(void) {
         assert(got == sizeof(k_raw_expected) && memcmp(out, k_raw_expected, got) == 0);
 
         /* Corrupt checksum must be rejected */
-        uint8_t bad_ck[sizeof(k_zstd_vec_comp)];
+        uint8_t bad_ck[sizeof(k_shared_zstd_vec)];
         memcpy(bad_ck, k_zstd_vec_comp, sizeof(bad_ck));
         bad_ck[sizeof(bad_ck) - 1U] ^= 0xFFU;
         assert(lfs_zstd_decompress(bad_ck, sizeof(bad_ck), out, sizeof(out), &got) != 0);
+
+        /* Trailing zero padding after valid frame is accepted; trailing non-zero garbage is rejected */
+        uint8_t padded[sizeof(k_shared_zstd_vec) + 16U];
+        memset(padded, 0, sizeof(padded));
+        memcpy(padded, k_zstd_vec_comp, k_zstd_vec_comp_sz);
+        assert(lfs_zstd_decompress(padded, sizeof(padded), out, sizeof(out), &got) == 0);
+        assert(got == strlen(k_zstd_msg));
+        padded[k_zstd_vec_comp_sz + 3U] = 0xABU;
+        assert(lfs_zstd_decompress(padded, sizeof(padded), out, sizeof(out), &got) != 0);
+
+        /* Empty 0-byte single-segment frame with checksum + dst==NULL must pass with zero UB */
+        /* xxHash64("", 0, seed=0) = 0xEF46DB3751D8E999 -> low 32 bits = 0x51D8E999 (LE: 99 E9 D8 51) */
+        static const uint8_t k_empty_ck[13] = {
+            0x28U, 0xb5U, 0x2fU, 0xfdU,
+            0x24U, /* single_seg=1, has_cksum=1, fcs_flag=0 (1-byte fcs) */
+            0x00U, /* fcs = 0 */
+            0x01U, 0x00U, 0x00U, /* last_block=1, btype=0 (raw), bsize=0 */
+            0x99U, 0xe9U, 0xd8U, 0x51U
+        };
+        assert(lfs_zstd_decompress(k_empty_ck, sizeof(k_empty_ck), NULL, 0U, &got) == 0);
+        assert(got == 0U);
+
+        /* Block size exceeding window_size (single-segment fcs=4, RLE block size=16) must be rejected */
+        static const uint8_t k_oversize_blk[10] = {
+            0x28U, 0xb5U, 0x2fU, 0xfdU,
+            0x20U, /* single_seg=1, fcs_flag=0 */
+            0x04U, /* fcs = 4 -> window_size = 4 */
+            0x83U, 0x00U, 0x00U, /* last=1, btype=1 (RLE), bsize=16 > 4 */
+            'A'
+        };
+        assert(lfs_zstd_decompress(k_oversize_blk, sizeof(k_oversize_blk), out, sizeof(out), &got) != 0);
     }
 
     /* 19b: End-to-end OpenZFS ZFS_COMP_ZSTD (comp=16) with 8-byte zfs_zstd_header_t */
@@ -3042,9 +3106,9 @@ static void test_zstd_decompression(void) {
         /* Replace file block (blk 7) with OpenZFS 8-byte zfs_zstd_header_t + k_zstd_vec_comp, psize=512, lsize=4096, comp=16 */
         uint8_t *zblk = blks + 7U * 4096U;
         memset(zblk, 0, 4096U);
-        put_be32(zblk + 0U, (uint32_t)sizeof(k_zstd_vec_comp)); /* c_len (BE) */
-        put_be32(zblk + 4U, (3U << 24) | 10405U);               /* version_level (BE) */
-        memcpy(zblk + 8U, k_zstd_vec_comp, sizeof(k_zstd_vec_comp));
+        put_be32(zblk + 0U, (uint32_t)k_zstd_vec_comp_sz); /* c_len (BE) */
+        put_be32(zblk + 4U, (3U << 24) | 10405U);          /* version_level (BE) */
+        memcpy(zblk + 8U, k_zstd_vec_comp, k_zstd_vec_comp_sz);
 
         /* Update file dnode (obj 3) BP to comp=16, psize=512, lsize=4096 */
         uint8_t *zpl_dnarr = blks + 4U * 4096U;
@@ -3142,19 +3206,18 @@ static void test_zstd_decompression(void) {
         size_t dpos = bch_write_bkey_i(dir_leaf + 160U, 10U, 4096ULL, 1ULL, 0U, de, 17U);
         put_le16(dir_leaf + 136U + 22U, (uint16_t)(dpos / 8U));
 
-        /* Extents leaf at 0x6000: zstd.txt -> 0x7000 with crc32 entry comp_type=4 (BCH_COMP_ZSTD), comp=1 sector (512B), uncomp=2 sectors (1024B) */
+        /* Extents leaf at 0x6000: zstd.txt -> 0x7000 with Linux extents_format.h crc32 entry comp_type=4 (BCH_COMP_ZSTD), comp=1 sector (512B), uncomp=2 sectors (1024B) */
         uint8_t *ext_leaf = img.data + 0x6000U;
         put_le64(ext_leaf + 136U, 3ULL);
         uint8_t ext_val[16];
-        /* crc32 entry: bit 1 set (tag 1), comp_type=4 at bits 9..15, comp_sec-1=0 at bits 16..22, uncomp_sec-1=1 at bits 23..29 */
-        uint64_t crc32_w = (1ULL << 1) | (4ULL << 9) | (0ULL << 16) | (1ULL << 23);
+        uint64_t crc32_w = bch_make_crc32(1U, 2U, 0U, 1U, 4U /* BCH_COMP_ZSTD */);
         put_le64(ext_val + 0U, crc32_w);
         put_le64(ext_val + 8U, bch_make_ptr(0x7000ULL, 0U));
         size_t epos = bch_write_bkey_i(ext_leaf + 160U, 6U, 4097ULL, 2ULL, 2U, ext_val, sizeof(ext_val));
         put_le16(ext_leaf + 136U + 22U, (uint16_t)(epos / 8U));
 
         /* Write Zstd frame at 0x7000 (zero-padded to 512B sector boundary) */
-        memcpy(img.data + 0x7000U, k_zstd_vec_comp, sizeof(k_zstd_vec_comp));
+        memcpy(img.data + 0x7000U, k_zstd_vec_comp, k_zstd_vec_comp_sz);
 
         legacyfs_t *fs = NULL;
         assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BCACHEFS, &fs) == 0);
@@ -3167,6 +3230,604 @@ static void test_zstd_decompression(void) {
         legacyfs_close(fs);
         free(img.data);
     }
+}
+
+/* 20. Bcachefs multi-bset extent merge (prefix, middle, suffix overwrites + whiteout/deleted hole punches) + compressed crc64/crc128 */
+static void test_bcachefs_multibset_merge(void) {
+    const size_t sz = 128U * 1024U;
+    mem_img_t img = { (uint8_t *)calloc(1, sz), sz };
+    assert(img.data != NULL);
+
+    static const uint8_t bch_magic[16] = {
+        0xc6, 0x85, 0x73, 0xf6, 0x66, 0xce, 0x90, 0xa9,
+        0xd9, 0x6a, 0x60, 0xcf, 0x80, 0x3d, 0xf7, 0xef
+    };
+    uint8_t *sb = img.data + 4096U;
+    put_le16(sb + 16U, 0x0100U);
+    memcpy(sb + 24U, bch_magic, 16U);
+    put_le16(sb + 120U, 8U);             /* block_size = 4096 */
+    sb[122] = 0U; sb[123] = 1U;
+    put_le64(sb + 144U, (16ULL << 12));  /* btree_node_size = 8192 (holds 2 bsets) */
+
+    uint8_t *vf = sb + 752U;
+    put_le32(vf + 4U, 11U);
+    size_t cpos = 24U;
+    uint8_t p8[8];
+
+    put_le64(p8, bch_make_ptr(0x8000ULL, 0U));
+    size_t r0 = bch_write_bkey_i(vf + cpos + 8U, 5U, UINT64_MAX, UINT64_MAX, 0U, p8, 8U);
+    put_le16(vf + cpos, (uint16_t)(r0 / 8U)); vf[cpos + 2] = 0U; vf[cpos + 3] = 0U; vf[cpos + 4] = 1U;
+    cpos += 8U + r0;
+
+    put_le64(p8, bch_make_ptr(0x4000ULL, 0U));
+    size_t r1 = bch_write_bkey_i(vf + cpos + 8U, 5U, 0ULL, UINT64_MAX, 0U, p8, 8U);
+    put_le16(vf + cpos, (uint16_t)(r1 / 8U)); vf[cpos + 2] = 1U; vf[cpos + 3] = 0U; vf[cpos + 4] = 1U;
+    cpos += 8U + r1;
+
+    put_le64(p8, bch_make_ptr(0x6000ULL, 0U));
+    size_t r2 = bch_write_bkey_i(vf + cpos + 8U, 5U, UINT64_MAX, UINT64_MAX, 0U, p8, 8U);
+    put_le16(vf + cpos, (uint16_t)(r2 / 8U)); vf[cpos + 2] = 2U; vf[cpos + 3] = 0U; vf[cpos + 4] = 1U;
+    cpos += 8U + r2;
+
+    put_le32(vf + 0U, (uint32_t)(cpos / 8U));
+    put_le32(sb + 124U, (uint32_t)(cpos / 8U));
+
+    /* Data blocks:
+     * 0x10000: 4096 x 'A' (base for merged.bin)
+     * 0x11000: 1024 x 'P' (prefix), 1024 x 'M' (middle), 1024 x 'S' (suffix)
+     * 0x12000: 4096 x 'X' (base for punched.bin)
+     * 0x13000: Zstd compressed frame (for crc64 Zstd test)
+     * 0x14000: Zstd compressed frame (for crc128 Zstd test)
+     */
+    memset(img.data + 0x10000U, 'A', 4096U);
+    memset(img.data + 0x11000U, 'P', 1024U);
+    memset(img.data + 0x11400U, 'M', 1024U);
+    memset(img.data + 0x11800U, 'S', 1024U);
+    memset(img.data + 0x12000U, 'X', 4096U);
+    memcpy(img.data + 0x13000U, k_shared_zstd_vec, sizeof(k_shared_zstd_vec));
+    memcpy(img.data + 0x14000U, k_shared_zstd_vec, sizeof(k_shared_zstd_vec));
+
+    /* Inodes leaf at 0x4000 */
+    uint8_t *ino_leaf = img.data + 0x4000U;
+    put_le64(ino_leaf + 136U, 50ULL);
+    size_t ipos = 0U;
+    uint8_t v3[96];
+    memset(v3, 0, sizeof(v3));
+    put_le16(v3 + 48U, (uint16_t)(S_IFDIR | 0755U));
+    ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4096ULL, 0U, v3, 56U);
+    put_le16(v3 + 48U, (uint16_t)(S_IFREG | 0644U));
+    put_le64(v3 + 32U, 4096ULL);
+    ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4201ULL, 0U, v3, 56U);
+    ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4202ULL, 0U, v3, 56U);
+    put_le64(v3 + 32U, strlen(k_shared_zstd_msg));
+    ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4203ULL, 0U, v3, 56U);
+    ipos += bch_write_bkey_i(ino_leaf + 160U + ipos, 29U, 0ULL, 4204ULL, 0U, v3, 56U);
+    put_le16(ino_leaf + 136U + 22U, (uint16_t)(ipos / 8U));
+
+    /* Dirents leaf at 0x6000 */
+    uint8_t *dir_leaf = img.data + 0x6000U;
+    put_le64(dir_leaf + 136U, 51ULL);
+    size_t dpos = 0U;
+    const struct { uint64_t ino; const char *name; } ents[4] = {
+        { 4201ULL, "merged.bin" },
+        { 4202ULL, "punched.bin" },
+        { 4203ULL, "crc64_zstd.txt" },
+        { 4204ULL, "crc128_zstd.txt" }
+    };
+    for (size_t i = 0; i < 4U; i++) {
+        uint8_t de[64];
+        memset(de, 0, sizeof(de));
+        put_le64(de, ents[i].ino);
+        de[8] = 8U;
+        size_t nl = strlen(ents[i].name);
+        memcpy(de + 9U, ents[i].name, nl);
+        dpos += bch_write_bkey_i(dir_leaf + 160U + dpos, 10U, 4096ULL, i + 1ULL, 0U, de, 9U + nl);
+    }
+    put_le16(dir_leaf + 136U + 22U, (uint16_t)(dpos / 8U));
+
+    /* Extents leaf at 0x8000 (2 bsets, seq=52):
+     * bset 0: base extents for 4201 ([0,8) 'A'), 4202 ([0,8) 'X'), 4203 (crc64 Zstd), 4204 (crc128 Zstd)
+     * bset 1 (at +4096 + 16):
+     *   4201: prefix [0,2) 'P', middle [3,5) 'M', suffix [6,8) 'S' (same bpos=8 as base!)
+     *   4202: whiteout [1,3), deleted [6,8) (same bpos=8 as base!)
+     */
+    uint8_t *ext_leaf = img.data + 0x8000U;
+    put_le64(ext_leaf + 136U, 52ULL);
+    size_t epos = 0U;
+    {
+        uint8_t ev8[8];
+        put_le64(ev8, bch_make_ptr(0x10000ULL, 0U));
+        epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4201ULL, 8ULL, 8U, ev8, sizeof(ev8));
+        put_le64(ev8, bch_make_ptr(0x12000ULL, 0U));
+        epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4202ULL, 8ULL, 8U, ev8, sizeof(ev8));
+
+        /* 4203: crc64 (16B) + ptr (8B) = 24B with Zstd comp=4, comp=1 sec, uncomp=2 sec */
+        uint8_t ev24[24];
+        memset(ev24, 0, sizeof(ev24));
+        put_le64(ev24 + 0U, bch_make_crc64_w0(1U, 2U, 0U, 0x2ABU, 2U, 4U /* BCH_COMP_ZSTD */));
+        put_le64(ev24 + 16U, bch_make_ptr(0x13000ULL, 0U));
+        epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4203ULL, 2ULL, 2U, ev24, sizeof(ev24));
+
+        /* 4204: crc128 (24B) + ptr (8B) = 32B with Zstd comp=4, comp=1 sec, uncomp=2 sec */
+        uint8_t ev32[32];
+        memset(ev32, 0, sizeof(ev32));
+        put_le64(ev32 + 0U, bch_make_crc128_w0(1U, 2U, 0U, 0x1234U, 3U, 4U /* BCH_COMP_ZSTD */));
+        put_le64(ev32 + 24U, bch_make_ptr(0x14000ULL, 0U));
+        epos += bch_write_bkey_i(ext_leaf + 160U + epos, 6U, 4204ULL, 2ULL, 2U, ev32, sizeof(ev32));
+    }
+    put_le16(ext_leaf + 136U + 22U, (uint16_t)(epos / 8U));
+
+    /* Bset 1 at offset 4096 + 16B csum */
+    uint8_t *bset1 = ext_leaf + 4096U + 16U;
+    put_le64(bset1 + 0U, 52ULL);
+    size_t epos1 = 0U;
+    {
+        uint8_t ev8[8];
+        put_le64(ev8, bch_make_ptr(0x11000ULL, 0U));
+        epos1 += bch_write_bkey_i(bset1 + 24U + epos1, 6U, 4201ULL, 2ULL, 2U, ev8, sizeof(ev8));
+        put_le64(ev8, bch_make_ptr(0x11400ULL, 0U));
+        epos1 += bch_write_bkey_i(bset1 + 24U + epos1, 6U, 4201ULL, 5ULL, 2U, ev8, sizeof(ev8));
+        put_le64(ev8, bch_make_ptr(0x11800ULL, 0U));
+        epos1 += bch_write_bkey_i(bset1 + 24U + epos1, 6U, 4201ULL, 8ULL, 2U, ev8, sizeof(ev8));
+
+        /* Hole punches on 4202: whiteout [1,3) and deleted [6,8) */
+        epos1 += bch_write_bkey_i(bset1 + 24U + epos1, 1U /* whiteout */, 4202ULL, 3ULL, 2U, NULL, 0U);
+        epos1 += bch_write_bkey_i(bset1 + 24U + epos1, 0U /* deleted  */, 4202ULL, 8ULL, 2U, NULL, 0U);
+    }
+    put_le16(bset1 + 22U, (uint16_t)(epos1 / 8U));
+
+    legacyfs_t *fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BCACHEFS, &fs) == 0);
+
+    uint64_t ino = 0;
+    uint8_t buf[4096];
+    size_t got = 0;
+
+    /* Verify prefix + middle + suffix overwrites preserve untouched base slices */
+    assert(legacyfs_lookup_path(fs, "/merged.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0 && got == 4096U);
+    for (size_t i = 0; i < 4096U; i++) {
+        uint8_t exp = 'A';
+        if (i < 1024U) exp = 'P';
+        else if (i >= 1536U && i < 2560U) exp = 'M';
+        else if (i >= 3072U) exp = 'S';
+        assert(buf[i] == exp);
+    }
+
+    /* Verify partial unaligned read spanning multiple overwritten segments */
+    uint8_t sub[1536];
+    assert(legacyfs_read(fs, ino, 512U, sizeof(sub), sub, &got) == 0 && got == sizeof(sub));
+    assert(memcmp(sub, buf + 512U, sizeof(sub)) == 0);
+
+    /* Verify whiteout + deleted hole punches zero punched ranges without losing untouched prefix/middle */
+    assert(legacyfs_lookup_path(fs, "/punched.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0 && got == 4096U);
+    for (size_t i = 0; i < 4096U; i++) {
+        uint8_t exp = 'X';
+        if ((i >= 512U && i < 1536U) || i >= 3072U) exp = 0U;
+        assert(buf[i] == exp);
+    }
+
+    /* Verify Linux extents_format.h crc64 + crc128 (24B) Zstd decompression */
+    assert(legacyfs_lookup_path(fs, "/crc64_zstd.txt", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+    assert(got == strlen(k_shared_zstd_msg) && memcmp(buf, k_shared_zstd_msg, got) == 0);
+
+    assert(legacyfs_lookup_path(fs, "/crc128_zstd.txt", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+    assert(got == strlen(k_shared_zstd_msg) && memcmp(buf, k_shared_zstd_msg, got) == 0);
+
+    legacyfs_close(fs);
+    free(img.data);
+}
+
+/* 21. OpenZFS v0.6.1 fixes: 112B embedded BP, blk_birth at +80, gang DVA1/DVA2 + cksum, indirect sparse holes at slot >= 4 */
+static void test_zfs_v061_fixes(void) {
+    const size_t data_base = 0x400000U;
+    const size_t dsz = data_base + 256U * 1024U;
+    mem_img_t img = { (uint8_t *)calloc(1, dsz), dsz };
+    assert(img.data != NULL);
+
+    zfs_write_label_nvlist(img.data, "v061pool", 0x99887766ULL, 0xD061ULL, 0xD061ULL, "disk", 0ULL, 9ULL, 0ULL, NULL, 0U);
+
+    uint8_t *mos_os    = img.data + data_base + 0x0000U;
+    uint8_t *mos_dnarr = img.data + data_base + 0x1000U;
+    uint8_t *mos_zap1  = img.data + data_base + 0x2000U;
+    uint8_t *zpl_os    = img.data + data_base + 0x3000U;
+    uint8_t *zpl_dnarr = img.data + data_base + 0x4000U;
+    uint8_t *zpl_mn    = img.data + data_base + 0x5000U;
+    uint8_t *zpl_rdir  = img.data + data_base + 0x6000U;
+
+    /* Extra blocks for our 4 test files:
+     * obj 3 (/emb112.bin): 112-byte embedded BP (words 0..5, 7..9, 11..15; blk_prop at w6, blk_birth at w10)
+     * obj 4 (/gang.bin): gang header at 0x9000 -> sub-BP0 on DVA1 (0xA000, 2048B) + sub-BP1 on DVA2 (0xB000, 2048B)
+     * obj 5 (/sparse_ind.bin): nlevels=2 with hole indirect BP -> reading slot 6 (>= 4) returns 4096 zeros
+     * obj 6 (/sparse_leaf.bin): nlevels=2 with indirect block at 0xC000 (slot 0 -> 0xD000, slot 5 = hole, slot 6 -> 0xE000)
+     */
+    uint8_t emb_expected[112];
+    for (size_t i = 0; i < 112U; i++) emb_expected[i] = (uint8_t)(0x10U + i);
+
+    uint8_t *gang_hdr   = img.data + data_base + 0x9000U;
+    uint8_t *gang_p0    = img.data + data_base + 0xA000U;
+    uint8_t *gang_p1    = img.data + data_base + 0xB000U;
+    uint8_t *ind_blk    = img.data + data_base + 0xC000U;
+    uint8_t *leaf_blk0  = img.data + data_base + 0xD000U;
+    uint8_t *leaf_blk6  = img.data + data_base + 0xE000U;
+
+    memset(gang_p0, 0xAA, 2048U);
+    memset(gang_p1, 0xBB, 2048U);
+    uint8_t gang_full[4096];
+    memcpy(gang_full, gang_p0, 2048U);
+    memcpy(gang_full + 2048U, gang_p1, 2048U);
+
+    /* Gang sub-BP 0 uses DVA1 ONLY (DVA0 zeroed); sub-BP 1 uses DVA2 ONLY (DVA0 & DVA1 zeroed) */
+    {
+        uint8_t *s0 = gang_hdr + 0U;
+        uint64_t sub_prop = ((uint64_t)((2048U >> 9) - 1U)) |
+                            ((uint64_t)((2048U >> 9) - 1U) << 16) |
+                            ((uint64_t)2U << 32) | /* comp=OFF */
+                            ((uint64_t)2U << 40) | /* cksum=OFF (parent gang cksum verifies payload) */
+                            ((uint64_t)19U << 48) |
+                            (1ULL << 63);
+        put_le64(s0 + 16U, 2048U >> 9);       /* DVA1 asize */
+        put_le64(s0 + 24U, 0xA000ULL >> 9);   /* DVA1 offset */
+        put_le64(s0 + 48U, sub_prop);
+        put_le64(s0 + 80U, 15ULL);            /* blk_birth at +80 */
+
+        uint8_t *s1 = gang_hdr + 128U;
+        put_le64(s1 + 32U, 2048U >> 9);       /* DVA2 asize */
+        put_le64(s1 + 40U, 0xB000ULL >> 9);   /* DVA2 offset */
+        put_le64(s1 + 48U, sub_prop);
+        put_le64(s1 + 80U, 15ULL);
+    }
+
+    memset(leaf_blk0, 'H', 4096U);
+    memset(leaf_blk6, 'T', 4096U);
+    zfs_make_bp_vdev(ind_blk + 0U * 128U, leaf_blk0, 0U, 0xD000ULL, 4096U, 4096U, 2U, 19U, 15ULL);
+    /* slot 5 is left all-zero (hole at slot >= 4) */
+    zfs_make_bp_vdev(ind_blk + 6U * 128U, leaf_blk6, 0U, 0xE000ULL, 4096U, 4096U, 2U, 19U, 15ULL);
+
+    zfs_mzap_add(zpl_rdir, 0, "emb112.bin",      (8ULL << 60) | 3ULL);
+    zfs_mzap_add(zpl_rdir, 1, "gang.bin",        (8ULL << 60) | 4ULL);
+    zfs_mzap_add(zpl_rdir, 2, "sparse_ind.bin",  (8ULL << 60) | 5ULL);
+    zfs_mzap_add(zpl_rdir, 3, "sparse_leaf.bin", (8ULL << 60) | 6ULL);
+    zfs_mzap_add(zpl_mn, 0, "ROOT", 2ULL);
+
+    #define INIT_DN(arr, oid, ot, indsh, nlvl, nbp, btype, blen, blksz, maxblk) do { \
+        uint8_t *dn = (arr) + (size_t)(oid) * 512U; \
+        dn[0] = (ot); dn[1] = (indsh); dn[2] = (nlvl); dn[3] = (nbp); dn[4] = (btype); \
+        put_le16(dn + 8, (uint16_t)((blksz) / 512U)); \
+        put_le16(dn + 10, (blen)); \
+        put_le64(dn + 16, (maxblk)); \
+    } while (0)
+
+    INIT_DN(zpl_dnarr, 1, 21U, 12U, 1U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp_vdev(zpl_dnarr + 1 * 512U + 64U, zpl_mn, 0U, 0x5000ULL, 4096U, 4096U, 2U, 21U, 15ULL);
+
+    INIT_DN(zpl_dnarr, 2, 20U, 12U, 1U, 1U, 17U, 176U, 4096U, 0ULL);
+    zfs_make_bp_vdev(zpl_dnarr + 2 * 512U + 64U, zpl_rdir, 0U, 0x6000ULL, 4096U, 4096U, 2U, 20U, 15ULL);
+    put_le64(zpl_dnarr + 2 * 512U + 192U + 72U, S_IFDIR | 0755ULL);
+    put_le64(zpl_dnarr + 2 * 512U + 192U + 96U, 2ULL);
+
+    /* Obj 3: 112-byte embedded BP */
+    INIT_DN(zpl_dnarr, 3, 19U, 12U, 1U, 1U, 17U, 176U, 512U, 0ULL);
+    {
+        uint8_t *ebp = zpl_dnarr + 3 * 512U + 64U;
+        size_t rp = 0U;
+        for (int w = 0; w < 16; w++) {
+            if (w == 6 || w == 10) continue;
+            uint64_t val = 0ULL;
+            for (int b = 0; b < 8; b++) val |= ((uint64_t)emb_expected[rp++]) << (b * 8);
+            put_le64(ebp + (size_t)w * 8U, val);
+        }
+        uint64_t eprop = ((uint64_t)(112U - 1U)) |
+                         ((uint64_t)(112U - 1U) << 25) |
+                         ((uint64_t)2U << 32) | /* comp=OFF */
+                         (1ULL << 39) |         /* BP_EMBEDDED */
+                         ((uint64_t)0U << 40) | /* BP_EMBEDDED_TYPE_DATA */
+                         ((uint64_t)19U << 48) |
+                         (1ULL << 63);
+        put_le64(ebp + 48U, eprop);
+        put_le64(ebp + 80U, 77ULL); /* blk_birth at word 10 (+80) */
+    }
+    put_le64(zpl_dnarr + 3 * 512U + 192U + 72U, S_IFREG | 0644ULL);
+    put_le64(zpl_dnarr + 3 * 512U + 192U + 80U, 112ULL);
+    put_le64(zpl_dnarr + 3 * 512U + 192U + 96U, 1ULL);
+
+    /* Obj 4: gang BP (DVA0 gang bit set -> 0x9000, Fletcher-4 over gang_full) */
+    INIT_DN(zpl_dnarr, 4, 19U, 12U, 1U, 1U, 17U, 176U, 4096U, 0ULL);
+    {
+        uint8_t *gbp = zpl_dnarr + 4 * 512U + 64U;
+        zfs_make_bp_vdev(gbp, gang_full, 0U, 0x9000ULL, 4096U, 4096U, 2U, 19U, 15ULL);
+        put_le64(gbp + 8U, (0x9000ULL >> 9) | (1ULL << 63)); /* set DVA0 gang bit */
+    }
+    put_le64(zpl_dnarr + 4 * 512U + 192U + 72U, S_IFREG | 0644ULL);
+    put_le64(zpl_dnarr + 4 * 512U + 192U + 80U, 4096ULL);
+    put_le64(zpl_dnarr + 4 * 512U + 192U + 96U, 1ULL);
+
+    /* Obj 5: nlevels=2 indirect hole (top BP all zero) */
+    INIT_DN(zpl_dnarr, 5, 19U, 12U, 2U, 1U, 17U, 176U, 4096U, 15ULL);
+    put_le64(zpl_dnarr + 5 * 512U + 192U + 72U, S_IFREG | 0644ULL);
+    put_le64(zpl_dnarr + 5 * 512U + 192U + 80U, 16ULL * 4096ULL);
+    put_le64(zpl_dnarr + 5 * 512U + 192U + 96U, 1ULL);
+
+    /* Obj 6: nlevels=2 with indirect block at 0xC000 (slot 0 = 'H', slot 5 = hole, slot 6 = 'T') */
+    INIT_DN(zpl_dnarr, 6, 19U, 12U, 2U, 1U, 17U, 176U, 4096U, 15ULL);
+    zfs_make_bp_vdev(zpl_dnarr + 6 * 512U + 64U, ind_blk, 0U, 0xC000ULL, 4096U, 4096U, 2U, 19U, 15ULL);
+    put_le64(zpl_dnarr + 6 * 512U + 192U + 72U, S_IFREG | 0644ULL);
+    put_le64(zpl_dnarr + 6 * 512U + 192U + 80U, 8ULL * 4096ULL);
+    put_le64(zpl_dnarr + 6 * 512U + 192U + 96U, 1ULL);
+
+    INIT_DN(zpl_os, 0, 10U, 12U, 1U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp_vdev(zpl_os + 64U, zpl_dnarr, 0U, 0x4000ULL, 4096U, 4096U, 2U, 10U, 15ULL);
+
+    zfs_mzap_add(mos_zap1, 0, "root_dataset", 2ULL);
+    INIT_DN(mos_dnarr, 1, 1U, 12U, 1U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp_vdev(mos_dnarr + 1 * 512U + 64U, mos_zap1, 0U, 0x2000ULL, 4096U, 4096U, 2U, 1U, 15ULL);
+    INIT_DN(mos_dnarr, 2, 12U, 12U, 1U, 1U, 12U, 256U, 512U, 0ULL);
+    put_le64(mos_dnarr + 2 * 512U + 192U + 8U, 3ULL);
+    INIT_DN(mos_dnarr, 3, 16U, 12U, 1U, 1U, 16U, 320U, 512U, 0ULL);
+    zfs_make_bp_vdev(mos_dnarr + 3 * 512U + 192U + 128U, zpl_os, 0U, 0x3000ULL, 4096U, 4096U, 2U, 11U, 15ULL);
+
+    INIT_DN(mos_os, 0, 10U, 12U, 1U, 1U, 0U, 0U, 4096U, 0ULL);
+    zfs_make_bp_vdev(mos_os + 64U, mos_dnarr, 0U, 0x1000ULL, 4096U, 4096U, 2U, 10U, 15ULL);
+    #undef INIT_DN
+
+    uint8_t *ub = img.data + 131072U;
+    put_le64(ub + 0U, 0x00bab10cULL);
+    put_le64(ub + 8U, 5000ULL);
+    put_le64(ub + 16U, 15ULL);
+    zfs_make_bp_vdev(ub + 40U, mos_os, 0U, 0x0000ULL, 4096U, 4096U, 2U, 11U, 15ULL);
+
+    legacyfs_t *fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_ZFS, &fs) == 0);
+
+    uint64_t ino = 0;
+    uint8_t buf[4096];
+    size_t got = 0;
+
+    /* 1. 112-byte embedded BP */
+    assert(legacyfs_lookup_path(fs, "/emb112.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, 112U, buf, &got) == 0 && got == 112U);
+    assert(memcmp(buf, emb_expected, 112U) == 0);
+
+    /* 2. Gang block with DVA1 and DVA2 sub-BPs */
+    assert(legacyfs_lookup_path(fs, "/gang.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, 4096U, buf, &got) == 0 && got == 4096U);
+    assert(memcmp(buf, gang_full, 4096U) == 0);
+
+    /* 3. Indirect sparse hole at slot 6 (>= 4) */
+    assert(legacyfs_lookup_path(fs, "/sparse_ind.bin", &ino) == 0);
+    memset(buf, 0xCC, sizeof(buf));
+    assert(legacyfs_read(fs, ino, 6ULL * 4096ULL, 4096U, buf, &got) == 0 && got == 4096U);
+    for (size_t i = 0; i < 4096U; i++) assert(buf[i] == 0U);
+
+    /* 4. Leaf sparse hole inside indirect block at slot 5 (>= 4) + live blocks at slots 0 & 6 */
+    assert(legacyfs_lookup_path(fs, "/sparse_leaf.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0ULL, 4096U, buf, &got) == 0 && got == 4096U && buf[0] == 'H' && buf[4095] == 'H');
+    memset(buf, 0xCC, sizeof(buf));
+    assert(legacyfs_read(fs, ino, 5ULL * 4096ULL, 4096U, buf, &got) == 0 && got == 4096U);
+    for (size_t i = 0; i < 4096U; i++) assert(buf[i] == 0U);
+    assert(legacyfs_read(fs, ino, 6ULL * 4096ULL, 4096U, buf, &got) == 0 && got == 4096U && buf[0] == 'T' && buf[4095] == 'T');
+
+    legacyfs_close(fs);
+
+    /* 5. Corrupt 1 byte in gang sub-BP 1 -> parent gang Fletcher-4 checksum must reject with -EIO */
+    gang_p1[42] ^= 0xFFU;
+    fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_ZFS, &fs) == 0);
+    assert(legacyfs_lookup_path(fs, "/gang.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, 4096U, buf, &got) == -EIO);
+    legacyfs_close(fs);
+
+    free(img.data);
+}
+
+/* 22. Btrfs v0.6.1 fixes: Zstd (comp=3 regular + inline), predecessor extent seek, RAID0 -ENOTSUP, walk error propagation */
+static void test_btrfs_v061_fixes(void) {
+    const size_t sz = 256U * 1024U;
+    mem_img_t img = { (uint8_t *)calloc(1, sz), sz };
+    assert(img.data != NULL);
+    const uint32_t nodesz = 4096U;
+
+    uint8_t *sb = img.data + 65536U;
+    memcpy(sb + 64, "_BHRfS_M", 8);
+    put_le64(sb + 80, 0x100000ULL);
+    put_le64(sb + 112, sz);
+    put_le64(sb + 120, 65536ULL);
+    put_le64(sb + 128, 256ULL);
+    put_le32(sb + 144, 4096U);
+    put_le32(sb + 148, nodesz);
+    put_le64(sb + 203, 1ULL); /* dev_item.devid = 1 */
+
+    /* sys_chunk_array:
+     * Chunk 0 (97B): SINGLE logical 0x100000..+64K -> phys 131072
+     * Chunk 1 (129B): RAID0 (type=1<<3, num_stripes=2) logical 0x200000..+64K -> must fail with -ENOTSUP
+     */
+    put_le32(sb + 160, 97U + 129U);
+    btrfs_put_key(sb + 811, 256ULL, 228U, 0x100000ULL);
+    uint8_t *ch0 = sb + 811 + 17;
+    put_le64(ch0 + 0, 65536ULL);
+    put_le64(ch0 + 24, 1ULL); /* DATA | SINGLE */
+    put_le16(ch0 + 44, 1U);
+    put_le64(ch0 + 48 + 0, 1ULL);
+    put_le64(ch0 + 48 + 8, 131072ULL);
+
+    btrfs_put_key(sb + 811 + 97, 256ULL, 228U, 0x200000ULL);
+    uint8_t *ch1 = sb + 811 + 97 + 17;
+    put_le64(ch1 + 0, 65536ULL);
+    put_le64(ch1 + 24, 1ULL | (1ULL << 3)); /* DATA | RAID0 */
+    put_le16(ch1 + 44, 2U);                 /* 2 stripes */
+    put_le64(ch1 + 48 + 0, 1ULL); put_le64(ch1 + 48 + 8, 196608ULL);
+    put_le64(ch1 + 48 + 32, 2ULL); put_le64(ch1 + 48 + 40, 196608ULL);
+
+    /* ROOT_TREE at logical 0x100000 -> phys 131072: FS_TREE at logical 0x101000 */
+    uint8_t *rt = img.data + 131072U;
+    put_le32(rt + 96, 1U);
+    rt[100] = 0;
+    uint32_t ritem_sz = 200U;
+    uint32_t ritem_off = nodesz - 101U - ritem_sz;
+    btrfs_put_key(rt + 101, 5ULL, 132U, 0ULL);
+    put_le32(rt + 101 + 17, ritem_off);
+    put_le32(rt + 101 + 21, ritem_sz);
+    put_le64(rt + 101 + ritem_off + 176, 0x101000ULL);
+
+    /* Data extents inside chunk 0:
+     * 0x102000 (phys 139264): Zstd compressed frame (300B)
+     * 0x103000 (phys 143360): 4096 x '1'
+     * 0x104000 (phys 147456): 4096 x '2'
+     * 0x105000 (phys 151552): 4096 x '3'
+     */
+    memcpy(img.data + 139264U, k_shared_zstd_vec, sizeof(k_shared_zstd_vec));
+    memset(img.data + 143360U, '1', 4096U);
+    memset(img.data + 147456U, '2', 4096U);
+    memset(img.data + 151552U, '3', 4096U);
+
+    /* FS_TREE leaf at logical 0x101000 -> phys 135168:
+     * 256: root dir + 4 DIR_INDEX entries: zstd_reg.txt(257), zstd_inl.txt(258), multi.bin(259), raid0.bin(260)
+     * 257: Zstd regular extent (comp=3)
+     * 258: Zstd inline extent (comp=3)
+     * 259: 3 contiguous extents at 0, 4096, 8192 (total 12288B)
+     * 260: regular extent on RAID0 chunk 0x200000
+     */
+    uint8_t *ft = img.data + 135168U;
+    put_le32(ft + 96, 15U);
+    ft[100] = 0;
+    uint32_t cur = nodesz - 101U;
+
+    #define BTRFS_ADD2(idx, oid, ktype, koff, body_ptr, body_len) do { \
+        cur -= (uint32_t)(body_len); \
+        memcpy(ft + 101U + cur, (body_ptr), (body_len)); \
+        uint8_t *itp = ft + 101U + (size_t)(idx) * 25U; \
+        btrfs_put_key(itp, (oid), (ktype), (koff)); \
+        put_le32(itp + 17, cur); \
+        put_le32(itp + 21, (uint32_t)(body_len)); \
+    } while (0)
+
+    uint8_t ino_buf[160];
+    btrfs_put_inode(ino_buf, S_IFDIR | 0755, 128);
+    BTRFS_ADD2(0, 256ULL, 1U, 0ULL, ino_buf, 160U);
+
+    const struct { uint64_t oid; uint64_t didx; const char *name; } dents[4] = {
+        { 257ULL, 2ULL, "zstd_reg.txt" },
+        { 258ULL, 3ULL, "zstd_inl.txt" },
+        { 259ULL, 4ULL, "multi.bin" },
+        { 260ULL, 5ULL, "raid0.bin" }
+    };
+    for (size_t i = 0; i < 4U; i++) {
+        uint8_t de[64];
+        memset(de, 0, sizeof(de));
+        size_t nl = strlen(dents[i].name);
+        btrfs_put_key(de, dents[i].oid, 1U, 0ULL);
+        put_le16(de + 27, (uint16_t)nl);
+        de[29] = 1U;
+        memcpy(de + 30, dents[i].name, nl);
+        BTRFS_ADD2(1U + i, 256ULL, 96U, dents[i].didx, de, 30U + nl);
+    }
+
+    size_t zmsg_len = strlen(k_shared_zstd_msg);
+    btrfs_put_inode(ino_buf, S_IFREG | 0644, zmsg_len);
+    BTRFS_ADD2(5, 257ULL, 1U, 0ULL, ino_buf, 160U);
+    uint8_t ext_zreg[53]; memset(ext_zreg, 0, sizeof(ext_zreg));
+    put_le64(ext_zreg + 8, zmsg_len);
+    ext_zreg[16] = 3U; /* BTRFS_COMPRESS_ZSTD */
+    ext_zreg[20] = 1U; /* REG */
+    put_le64(ext_zreg + 21, 0x102000ULL);
+    put_le64(ext_zreg + 29, sizeof(k_shared_zstd_vec));
+    put_le64(ext_zreg + 37, 0ULL);
+    put_le64(ext_zreg + 45, zmsg_len);
+    BTRFS_ADD2(6, 257ULL, 108U, 0ULL, ext_zreg, sizeof(ext_zreg));
+
+    btrfs_put_inode(ino_buf, S_IFREG | 0644, zmsg_len);
+    BTRFS_ADD2(7, 258ULL, 1U, 0ULL, ino_buf, 160U);
+    uint8_t ext_zinl[21 + sizeof(k_shared_zstd_vec)];
+    memset(ext_zinl, 0, sizeof(ext_zinl));
+    put_le64(ext_zinl + 8, zmsg_len);
+    ext_zinl[16] = 3U; /* BTRFS_COMPRESS_ZSTD */
+    ext_zinl[20] = 0U; /* INLINE */
+    memcpy(ext_zinl + 21, k_shared_zstd_vec, sizeof(k_shared_zstd_vec));
+    BTRFS_ADD2(8, 258ULL, 108U, 0ULL, ext_zinl, sizeof(ext_zinl));
+
+    btrfs_put_inode(ino_buf, S_IFREG | 0644, 12288ULL);
+    BTRFS_ADD2(9, 259ULL, 1U, 0ULL, ino_buf, 160U);
+    for (uint64_t ei = 0; ei < 3ULL; ei++) {
+        uint8_t em[53]; memset(em, 0, sizeof(em));
+        put_le64(em + 8, 4096ULL);
+        em[16] = 0U; em[20] = 1U;
+        put_le64(em + 21, 0x103000ULL + ei * 0x1000ULL);
+        put_le64(em + 29, 4096ULL);
+        put_le64(em + 37, 0ULL);
+        put_le64(em + 45, 4096ULL);
+        BTRFS_ADD2(10U + ei, 259ULL, 108U, ei * 4096ULL, em, sizeof(em));
+    }
+
+    btrfs_put_inode(ino_buf, S_IFREG | 0644, 4096ULL);
+    BTRFS_ADD2(13, 260ULL, 1U, 0ULL, ino_buf, 160U);
+    uint8_t er0[53]; memset(er0, 0, sizeof(er0));
+    put_le64(er0 + 8, 4096ULL);
+    er0[16] = 0U; er0[20] = 1U;
+    put_le64(er0 + 21, 0x200000ULL);
+    put_le64(er0 + 29, 4096ULL);
+    put_le64(er0 + 37, 0ULL);
+    put_le64(er0 + 45, 4096ULL);
+    BTRFS_ADD2(14, 260ULL, 108U, 0ULL, er0, sizeof(er0));
+    #undef BTRFS_ADD2
+
+    legacyfs_t *fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BTRFS, &fs) == 0);
+
+    uint64_t ino = 0;
+    char buf[1024];
+    size_t got = 0;
+
+    /* 1. Btrfs Zstd regular extent (comp == 3) */
+    assert(legacyfs_lookup_path(fs, "/zstd_reg.txt", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+    assert(got == zmsg_len && memcmp(buf, k_shared_zstd_msg, got) == 0);
+
+    /* 2. Btrfs Zstd inline extent (comp == 3) */
+    assert(legacyfs_lookup_path(fs, "/zstd_inl.txt", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, sizeof(buf), buf, &got) == 0);
+    assert(got == zmsg_len && memcmp(buf, k_shared_zstd_msg, got) == 0);
+
+    /* 3. Predecessor extent seek across multi-extent file */
+    assert(legacyfs_lookup_path(fs, "/multi.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 5000ULL, 16U, buf, &got) == 0 && got == 16U);
+    for (size_t i = 0; i < 16U; i++) assert(buf[i] == '2');
+    assert(legacyfs_read(fs, ino, 8190ULL, 4U, buf, &got) == 0 && got == 4U);
+    assert(buf[0] == '2' && buf[1] == '2' && buf[2] == '3' && buf[3] == '3');
+
+    /* 4. Multi-device RAID0 chunk returns -ENOTSUP instead of corrupt stripe-0 data */
+    assert(legacyfs_lookup_path(fs, "/raid0.bin", &ino) == 0);
+    assert(legacyfs_read(fs, ino, 0, 64U, buf, &got) == -ENOTSUP);
+
+    /* 5. btrfs_walk_range error propagation: corrupt FS_TREE node level > 7 and reopen */
+    legacyfs_close(fs);
+    /* Make FS_TREE an internal level-1 node with a child pointing to an unmapped logical address */
+    uint8_t *bad_ft = img.data + 135168U;
+    put_le32(bad_ft + 96, 2U);
+    bad_ft[100] = 1U; /* level 1 */
+    btrfs_put_key(bad_ft + 101U + 0U, 256ULL, 1U, 0ULL);
+    put_le64(bad_ft + 101U + 17U, 0x106000ULL); /* valid leaf with root inode only */
+    btrfs_put_key(bad_ft + 101U + 33U, 256ULL, 96U, 0ULL);
+    put_le64(bad_ft + 101U + 33U + 17U, 0x999000ULL); /* unmapped logical -> -EIO */
+
+    uint8_t *leaf0 = img.data + 155648U; /* logical 0x106000 */
+    put_le32(leaf0 + 96, 1U);
+    leaf0[100] = 0U;
+    uint32_t ioff = nodesz - 101U - 160U;
+    btrfs_put_key(leaf0 + 101, 256ULL, 1U, 0ULL);
+    put_le32(leaf0 + 101 + 17, ioff);
+    put_le32(leaf0 + 101 + 21, 160U);
+    btrfs_put_inode(leaf0 + 101 + ioff, S_IFDIR | 0755, 64);
+
+    fs = NULL;
+    assert(legacyfs_open_io(mem_read_cb, &img, img.size, LEGACYFS_KIND_BTRFS, &fs) == 0);
+    /* lookup_path triggers readdir -> walk_range hits unmapped child 0x999000 -> MUST propagate -EIO! */
+    assert(legacyfs_lookup_path(fs, "/anything", &ino) == -EIO);
+    legacyfs_close(fs);
+
+    free(img.data);
 }
 
 int main(void) {
@@ -3212,8 +3873,14 @@ int main(void) {
     test_zfs_multivdev();
     printf("[legacyfs] Testing Zstandard (RFC 8878 direct + OpenZFS comp=16 + Bcachefs BCH_COMP_ZSTD)...\n");
     test_zstd_decompression();
+    printf("[legacyfs] Testing Bcachefs multi-bset extent merge & Linux crc64/crc128 layouts...\n");
+    test_bcachefs_multibset_merge();
+    printf("[legacyfs] Testing OpenZFS v0.6.1 fixes (112B embedded BP, blk_birth, gang DVA1/2 + cksum, indirect holes)...\n");
+    test_zfs_v061_fixes();
+    printf("[legacyfs] Testing Btrfs v0.6.1 fixes (Zstd comp=3, extent seek, RAID0 -ENOTSUP, error propagation)...\n");
+    test_btrfs_v061_fixes();
     printf("[legacyfs] Testing all remaining filesystem and container probes...\n");
     test_tier2_probes_and_fuzz_bounds();
-    printf("[legacyfs] All 37 filesystem and container tests passed.\n");
+    printf("[legacyfs] All 40 filesystem and container tests passed.\n");
     return 0;
 }

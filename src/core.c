@@ -223,13 +223,19 @@ static int lfs_fd_read_cb(void *ctx_ptr, uint64_t offset, size_t length, void *b
 
     uint8_t *bounce = (uint8_t *)malloc(aligned_len);
     if (!bounce) return ENOMEM;
-    ssize_t n = pread(ctx->fd, bounce, aligned_len, (off_t)aligned_start);
-    if (n <= (ssize_t)head_skip) {
-        free(bounce);
-        return EIO;
+    size_t done = 0;
+    while (done < aligned_len) {
+        ssize_t n = pread(ctx->fd, bounce + done, aligned_len - done, (off_t)(aligned_start + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = errno ? errno : EIO;
+            free(bounce);
+            return err;
+        }
+        if (n == 0) break;
+        done += (size_t)n;
     }
-    size_t avail = (size_t)n - head_skip;
-    if (avail < length) {
+    if (done <= head_skip || done - head_skip < length) {
         free(bounce);
         return EIO;
     }
@@ -575,6 +581,7 @@ int legacyfs_lookup_path(legacyfs_t *fs, const char *path, uint64_t *out_ino) {
 
     uint64_t stack[64];
     int depth = 0;
+    int cur_known_dir = 1; /* root inode is always a directory */
 
     while (*p != '\0') {
         const char *slash = strchr(p, '/');
@@ -590,26 +597,37 @@ int legacyfs_lookup_path(legacyfs_t *fs, const char *path, uint64_t *out_ino) {
         comp[comp_len] = '\0';
 
         if (strcmp(comp, ".") == 0) {
-            /* stay on cur */
+            if (!cur_known_dir) {
+                legacyfs_attr_t attr;
+                int arc = legacyfs_getattr(fs, cur, &attr);
+                if (arc != 0) return arc;
+                if (attr.ftype != LEGACYFS_FT_DIR) return -ENOTDIR;
+                cur_known_dir = 1;
+            }
         } else if (strcmp(comp, "..") == 0) {
+            if (!cur_known_dir) {
+                legacyfs_attr_t attr;
+                int arc = legacyfs_getattr(fs, cur, &attr);
+                if (arc != 0) return arc;
+                if (attr.ftype != LEGACYFS_FT_DIR) return -ENOTDIR;
+            }
             if (depth > 0) {
                 cur = stack[--depth];
             } else {
                 cur = legacyfs_root_ino(fs);
             }
+            cur_known_dir = 1;
         } else {
-            legacyfs_attr_t attr;
-            int arc = legacyfs_getattr(fs, cur, &attr);
-            if (arc != 0) return arc;
-            if (attr.ftype != LEGACYFS_FT_DIR) return -ENOTDIR;
-
-            if (depth < 64) {
-                stack[depth++] = cur;
-            }
+            /* All drivers validate directory type inside lookup/readdir and return -ENOTDIR,
+             * avoiding a redundant getattr per path component. */
             uint64_t next_ino = 0;
             int lrc = legacyfs_lookup(fs, cur, comp, &next_ino);
             if (lrc != 0) return lrc;
+            if (depth < 64) {
+                stack[depth++] = cur;
+            }
             cur = next_ino;
+            cur_known_dir = 0;
         }
 
         if (!slash) break;

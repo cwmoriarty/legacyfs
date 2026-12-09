@@ -13,9 +13,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define LFS_FUSE_META_CACHE_SLOTS 256U
+
+typedef struct {
+    int valid;
+    char *path;
+    uint64_t ino;
+    legacyfs_attr_t attr;
+} lfs_fuse_meta_entry_t;
+
 typedef struct {
     legacyfs_t *fs;
     pthread_mutex_t lock;
+    pthread_rwlock_t meta_lock;
+    lfs_fuse_meta_entry_t meta_cache[LFS_FUSE_META_CACHE_SLOTS];
+    size_t meta_next_evict;
+    legacyfs_statfs_t cached_statfs;
+    int has_cached_statfs;
     int override_uid;
     uid_t uid;
     int override_gid;
@@ -23,6 +37,61 @@ typedef struct {
 } lfs_fuse_state_t;
 
 static lfs_fuse_state_t g_state;
+
+static uint32_t lfs_fuse_hash_path(const char *path) {
+    uint32_t h = 2166136261U;
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        h ^= *p;
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static int lfs_fuse_meta_lookup(const char *path, uint64_t *out_ino, legacyfs_attr_t *out_attr) {
+    uint32_t h = lfs_fuse_hash_path(path);
+    size_t start = h & (LFS_FUSE_META_CACHE_SLOTS - 1U);
+    int found = 0;
+
+    pthread_rwlock_rdlock(&g_state.meta_lock);
+    for (size_t probe = 0; probe < 8U; probe++) {
+        const lfs_fuse_meta_entry_t *e = &g_state.meta_cache[(start + probe) & (LFS_FUSE_META_CACHE_SLOTS - 1U)];
+        if (e->valid && e->path && strcmp(e->path, path) == 0) {
+            if (out_ino) *out_ino = e->ino;
+            if (out_attr) *out_attr = e->attr;
+            found = 1;
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&g_state.meta_lock);
+    return found;
+}
+
+static void lfs_fuse_meta_insert(const char *path, uint64_t ino, const legacyfs_attr_t *attr) {
+    uint32_t h = lfs_fuse_hash_path(path);
+    size_t start = h & (LFS_FUSE_META_CACHE_SLOTS - 1U);
+    char *copy = strdup(path);
+    if (!copy) return;
+
+    pthread_rwlock_wrlock(&g_state.meta_lock);
+    size_t target = start;
+    for (size_t probe = 0; probe < 8U; probe++) {
+        size_t idx = (start + probe) & (LFS_FUSE_META_CACHE_SLOTS - 1U);
+        lfs_fuse_meta_entry_t *e = &g_state.meta_cache[idx];
+        if (!e->valid || (e->path && strcmp(e->path, path) == 0)) {
+            target = idx;
+            break;
+        }
+        if (probe == 7U) {
+            target = (start + (g_state.meta_next_evict++ & 7U)) & (LFS_FUSE_META_CACHE_SLOTS - 1U);
+        }
+    }
+    free(g_state.meta_cache[target].path);
+    g_state.meta_cache[target].path = copy;
+    g_state.meta_cache[target].ino = ino;
+    g_state.meta_cache[target].attr = *attr;
+    g_state.meta_cache[target].valid = 1;
+    pthread_rwlock_unlock(&g_state.meta_lock);
+}
 
 static void attr_to_stat(const legacyfs_attr_t *a, struct stat *st) {
     memset(st, 0, sizeof(*st));
@@ -40,25 +109,40 @@ static void attr_to_stat(const legacyfs_attr_t *a, struct stat *st) {
 
 static int lfs_fuse_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi) {
     (void)fi;
-    pthread_mutex_lock(&g_state.lock);
+    legacyfs_attr_t attr;
+    if (lfs_fuse_meta_lookup(path, NULL, &attr)) {
+        attr_to_stat(&attr, stbuf);
+        return 0;
+    }
+
     uint64_t ino = 0;
+    pthread_mutex_lock(&g_state.lock);
     int rc = legacyfs_lookup_path(g_state.fs, path, &ino);
     if (rc == 0) {
-        legacyfs_attr_t attr;
         rc = legacyfs_getattr(g_state.fs, ino, &attr);
-        if (rc == 0) {
-            attr_to_stat(&attr, stbuf);
-        }
     }
     pthread_mutex_unlock(&g_state.lock);
+
+    if (rc == 0) {
+        lfs_fuse_meta_insert(path, ino, &attr);
+        attr_to_stat(&attr, stbuf);
+    }
     return rc;
 }
 
 typedef struct {
-    void *buf;
-    fuse_fill_dir_t filler;
+    char *name;
+    uint64_t ino;
+    legacyfs_ftype_t ftype;
+} fuse_dir_entry_t;
+
+typedef struct {
+    fuse_dir_entry_t *items;
+    size_t count;
+    size_t cap;
     int seen_dot;
     int seen_dotdot;
+    int oom;
 } fuse_dir_pack_t;
 
 static int fuse_readdir_cb(void *user_ctx, const char *name, uint64_t ino, legacyfs_ftype_t ftype) {
@@ -70,13 +154,26 @@ static int fuse_readdir_cb(void *user_ctx, const char *name, uint64_t ino, legac
         if (pk->seen_dotdot) return 0;
         pk->seen_dotdot = 1;
     }
-    struct stat st;
-    memset(&st, 0, sizeof(st));
-    st.st_ino = (ino_t)ino;
-    if (ftype == LEGACYFS_FT_DIR) st.st_mode = S_IFDIR | 0555;
-    else if (ftype == LEGACYFS_FT_SYMLINK) st.st_mode = S_IFLNK | 0777;
-    else st.st_mode = S_IFREG | 0444;
-    return pk->filler(pk->buf, name, &st, 0, (enum fuse_fill_dir_flags)0);
+    if (pk->count == pk->cap) {
+        size_t ncap = pk->cap ? pk->cap * 2U : 64U;
+        fuse_dir_entry_t *ni = (fuse_dir_entry_t *)realloc(pk->items, ncap * sizeof(fuse_dir_entry_t));
+        if (!ni) {
+            pk->oom = 1;
+            return 1;
+        }
+        pk->items = ni;
+        pk->cap = ncap;
+    }
+    char *ncopy = strdup(name);
+    if (!ncopy) {
+        pk->oom = 1;
+        return 1;
+    }
+    pk->items[pk->count].name = ncopy;
+    pk->items[pk->count].ino = ino;
+    pk->items[pk->count].ftype = ftype;
+    pk->count++;
+    return 0;
 }
 
 static int lfs_fuse_readdir(
@@ -91,18 +188,43 @@ static int lfs_fuse_readdir(
     (void)fi;
     (void)flags;
 
-    pthread_mutex_lock(&g_state.lock);
     uint64_t ino = 0;
-    int rc = legacyfs_lookup_path(g_state.fs, path, &ino);
+    int have_ino = lfs_fuse_meta_lookup(path, &ino, NULL);
+    fuse_dir_pack_t pk;
+    memset(&pk, 0, sizeof(pk));
+
+    pthread_mutex_lock(&g_state.lock);
+    int rc = 0;
+    if (!have_ino) {
+        rc = legacyfs_lookup_path(g_state.fs, path, &ino);
+    }
     if (rc == 0) {
-        fuse_dir_pack_t pk = { buf, filler, 0, 0 };
         rc = legacyfs_readdir(g_state.fs, ino, fuse_readdir_cb, &pk);
-        if (rc == 0) {
-            if (!pk.seen_dot) filler(buf, ".", NULL, 0, (enum fuse_fill_dir_flags)0);
-            if (!pk.seen_dotdot) filler(buf, "..", NULL, 0, (enum fuse_fill_dir_flags)0);
-        }
     }
     pthread_mutex_unlock(&g_state.lock);
+
+    if (pk.oom) {
+        rc = -ENOMEM;
+    } else if (rc == 0) {
+        for (size_t i = 0; i < pk.count; i++) {
+            struct stat st;
+            memset(&st, 0, sizeof(st));
+            st.st_ino = (ino_t)pk.items[i].ino;
+            if (pk.items[i].ftype == LEGACYFS_FT_DIR) st.st_mode = S_IFDIR | 0555;
+            else if (pk.items[i].ftype == LEGACYFS_FT_SYMLINK) st.st_mode = S_IFLNK | 0777;
+            else st.st_mode = S_IFREG | 0444;
+            if (filler(buf, pk.items[i].name, &st, 0, (enum fuse_fill_dir_flags)0) != 0) {
+                break;
+            }
+        }
+        if (!pk.seen_dot) filler(buf, ".", NULL, 0, (enum fuse_fill_dir_flags)0);
+        if (!pk.seen_dotdot) filler(buf, "..", NULL, 0, (enum fuse_fill_dir_flags)0);
+    }
+
+    for (size_t i = 0; i < pk.count; i++) {
+        free(pk.items[i].name);
+    }
+    free(pk.items);
     return rc;
 }
 
@@ -110,26 +232,45 @@ static int lfs_fuse_open(const char *path, struct fuse_file_info *fi) {
     if ((fi->flags & O_ACCMODE) != O_RDONLY) {
         return -EROFS;
     }
-    pthread_mutex_lock(&g_state.lock);
     uint64_t ino = 0;
+    if (lfs_fuse_meta_lookup(path, &ino, NULL)) {
+        fi->fh = ino;
+        return 0;
+    }
+
+    legacyfs_attr_t attr;
+    int got_attr = 0;
+    pthread_mutex_lock(&g_state.lock);
     int rc = legacyfs_lookup_path(g_state.fs, path, &ino);
     if (rc == 0) {
         fi->fh = ino;
+        if (legacyfs_getattr(g_state.fs, ino, &attr) == 0) {
+            got_attr = 1;
+        }
     }
     pthread_mutex_unlock(&g_state.lock);
+
+    if (rc == 0 && got_attr) {
+        lfs_fuse_meta_insert(path, ino, &attr);
+    }
     return rc;
 }
 
 static int lfs_fuse_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
     if (offset < 0) return -EINVAL;
     if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
-    pthread_mutex_lock(&g_state.lock);
+
     uint64_t ino = (fi && fi->fh != 0) ? fi->fh : 0;
+    if (ino == 0) {
+        (void)lfs_fuse_meta_lookup(path, &ino, NULL);
+    }
+
+    size_t got = 0;
+    pthread_mutex_lock(&g_state.lock);
     int rc = 0;
     if (ino == 0) {
         rc = legacyfs_lookup_path(g_state.fs, path, &ino);
     }
-    size_t got = 0;
     if (rc == 0) {
         rc = legacyfs_read(g_state.fs, ino, (uint64_t)offset, size, buf, &got);
     }
@@ -138,9 +279,14 @@ static int lfs_fuse_read(const char *path, char *buf, size_t size, off_t offset,
 }
 
 static int lfs_fuse_readlink(const char *path, char *buf, size_t size) {
-    pthread_mutex_lock(&g_state.lock);
     uint64_t ino = 0;
-    int rc = legacyfs_lookup_path(g_state.fs, path, &ino);
+    int have_ino = lfs_fuse_meta_lookup(path, &ino, NULL);
+
+    pthread_mutex_lock(&g_state.lock);
+    int rc = 0;
+    if (!have_ino) {
+        rc = legacyfs_lookup_path(g_state.fs, path, &ino);
+    }
     if (rc == 0) {
         size_t got = 0;
         rc = legacyfs_readlink(g_state.fs, ino, buf, size, &got);
@@ -152,9 +298,15 @@ static int lfs_fuse_readlink(const char *path, char *buf, size_t size) {
 static int lfs_fuse_statfs(const char *path, struct statvfs *stbuf) {
     (void)path;
     memset(stbuf, 0, sizeof(*stbuf));
-    pthread_mutex_lock(&g_state.lock);
     legacyfs_statfs_t s;
-    int rc = legacyfs_statfs(g_state.fs, &s);
+    int rc = 0;
+    if (g_state.has_cached_statfs) {
+        s = g_state.cached_statfs;
+    } else {
+        pthread_mutex_lock(&g_state.lock);
+        rc = legacyfs_statfs(g_state.fs, &s);
+        pthread_mutex_unlock(&g_state.lock);
+    }
     if (rc == 0) {
         stbuf->f_bsize = s.block_size;
         stbuf->f_frsize = s.block_size;
@@ -163,7 +315,6 @@ static int lfs_fuse_statfs(const char *path, struct statvfs *stbuf) {
         stbuf->f_bavail = 0;
         stbuf->f_namemax = s.namemax;
     }
-    pthread_mutex_unlock(&g_state.lock);
     return rc;
 }
 
@@ -173,6 +324,11 @@ static void lfs_fuse_destroy(void *priv) {
         legacyfs_close(g_state.fs);
         g_state.fs = NULL;
     }
+    for (size_t i = 0; i < LFS_FUSE_META_CACHE_SLOTS; i++) {
+        free(g_state.meta_cache[i].path);
+        g_state.meta_cache[i].path = NULL;
+    }
+    pthread_rwlock_destroy(&g_state.meta_lock);
     pthread_mutex_destroy(&g_state.lock);
 }
 
@@ -255,6 +411,7 @@ static int filter_mount_options(
 int main(int argc, char **argv) {
     memset(&g_state, 0, sizeof(g_state));
     pthread_mutex_init(&g_state.lock, NULL);
+    pthread_rwlock_init(&g_state.meta_lock, NULL);
 
     const char *prog_base = strrchr(argv[0], '/');
     prog_base = prog_base ? (prog_base + 1) : argv[0];
@@ -341,12 +498,19 @@ int main(int argc, char **argv) {
     free(dev_copy);
     if (rc != 0) {
         fprintf(stderr, "%s: failed to open %s: %s\n", argv[0], device_path, strerror(-rc));
+        pthread_rwlock_destroy(&g_state.meta_lock);
+        pthread_mutex_destroy(&g_state.lock);
         return 1;
+    }
+
+    if (legacyfs_statfs(g_state.fs, &g_state.cached_statfs) == 0) {
+        g_state.has_cached_statfs = 1;
     }
 
     if (fake_mount) {
         legacyfs_close(g_state.fs);
         g_state.fs = NULL;
+        pthread_rwlock_destroy(&g_state.meta_lock);
         pthread_mutex_destroy(&g_state.lock);
         return 0;
     }

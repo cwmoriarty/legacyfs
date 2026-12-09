@@ -37,7 +37,7 @@
 #define F2FS_NIDS_PER_BLOCK          1018U
 #define F2FS_NAT_ENTRY_PER_BLOCK     455U
 #define F2FS_NR_DENTRY_IN_BLOCK      214U
-#define F2FS_META_CACHE_SLOTS        4U
+#define F2FS_META_CACHE_SLOTS        32U
 
 typedef struct {
     int valid;
@@ -627,6 +627,7 @@ static int f2fs_read_inode_data(
         return 0;
     }
 
+    const f2fs_priv_t *p = (const f2fs_priv_t *)fs->priv;
     uint8_t blk_buf[F2FS_BLKSIZE];
     size_t done = 0;
     while (done < to_read) {
@@ -641,12 +642,28 @@ static int f2fs_read_inode_data(
         if (rc != 0) return rc;
         if (pblk == 0 || pblk == 0xFFFFFFFFU) {
             memset(dst + done, 0, step);
+            done += step;
+        } else if (boff == 0U && step == F2FS_BLKSIZE) {
+            /* Coalesce contiguous full 4 KiB blocks into a single direct read */
+            size_t run = 1U;
+            size_t max_run = (to_read - done) / F2FS_BLKSIZE;
+            if (max_run > 64U) max_run = 64U;
+            while (run < max_run) {
+                uint32_t next_pblk = 0;
+                if (f2fs_map_logical_blk(fs, ii, lblk + run, &next_pblk) != 0) break;
+                if (next_pblk != pblk + (uint32_t)run || (uint64_t)next_pblk >= p->block_count) break;
+                run++;
+            }
+            if ((uint64_t)pblk + run > p->block_count) return -EIO;
+            rc = lfs_read_bytes(fs, (uint64_t)pblk * F2FS_BLKSIZE, run * F2FS_BLKSIZE, dst + done);
+            if (rc != 0) return rc;
+            done += run * F2FS_BLKSIZE;
         } else {
             rc = f2fs_read_blk(fs, pblk, blk_buf);
             if (rc != 0) return rc;
             memcpy(dst + done, blk_buf + boff, step);
+            done += step;
         }
-        done += step;
     }
 
     if (out_read) *out_read = done;

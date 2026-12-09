@@ -52,8 +52,9 @@ static uint64_t zfs_u64(const void *p, int le) {
 
 #define ZFS_MAX_TOP_VDEVS       32U
 #define ZFS_MAX_CHILDREN        32U
-#define ZFS_BLK_CACHE_SLOTS     4U
+#define ZFS_BLK_CACHE_SLOTS     32U
 #define ZFS_BLK_CACHE_MAX_SIZE  (1024U * 1024U)
+#define ZFS_ZEC_MAGIC           0x210da7ab10c7a11ULL
 
 typedef enum {
     ZFS_VDEV_DISK = 0,
@@ -591,12 +592,21 @@ typedef struct {
 
 typedef struct {
     int valid;
+    int pin;
     uint32_t vdev_id;
     uint64_t dva_off;
+    uint64_t birth;
+    uint8_t is_gang;
     size_t lsize;
     uint64_t lru_tick;
     uint8_t *data;
 } zfs_blk_cache_entry_t;
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    int cache_slot; /* >= 0 if pinned in priv->blk_cache; -1 if heap-allocated */
+} zfs_blk_ref_t;
 
 typedef struct {
     int pool_is_le;
@@ -615,24 +625,31 @@ typedef struct {
     zfs_sa_layout_t sa_layouts[32];
     size_t sa_layout_count;
 
-    /* Single-block ZPL meta-dnode block cache */
-    uint64_t cached_dn_blkid;
-    uint8_t *cached_dn_buf;
-    size_t cached_dn_len;
-    int has_dn_cache;
-
-    /* 4-entry LRU decompressed block cache keyed by (dva0_vdev, dva0_offset, lsize) */
+    /* 32-entry pinned LRU decompressed block cache keyed by (vdev, dva_off, lsize, birth, is_gang) */
     zfs_blk_cache_entry_t blk_cache[ZFS_BLK_CACHE_SLOTS];
     uint64_t blk_cache_tick;
 } zfs_priv_t;
 
 static void zfs_free_priv(zfs_priv_t *p) {
     if (!p) return;
-    free(p->cached_dn_buf);
     for (size_t i = 0; i < ZFS_BLK_CACHE_SLOTS; i++) {
         free(p->blk_cache[i].data);
     }
     free(p);
+}
+
+static void zfs_blk_ref_put(zfs_priv_t *priv, zfs_blk_ref_t *ref) {
+    if (!ref || !ref->data) return;
+    if (ref->cache_slot >= 0 && priv && (size_t)ref->cache_slot < ZFS_BLK_CACHE_SLOTS) {
+        if (priv->blk_cache[ref->cache_slot].pin > 0) {
+            priv->blk_cache[ref->cache_slot].pin--;
+        }
+    } else {
+        free((void *)ref->data);
+    }
+    ref->data = NULL;
+    ref->len = 0;
+    ref->cache_slot = -1;
 }
 
 static int zfs_blk_cache_lookup(
@@ -640,55 +657,80 @@ static int zfs_blk_cache_lookup(
     uint32_t vdev_id,
     uint64_t dva_off,
     size_t lsize,
-    uint8_t **out_buf
+    uint64_t birth,
+    uint8_t is_gang,
+    zfs_blk_ref_t *out_ref
 ) {
     for (size_t i = 0; i < ZFS_BLK_CACHE_SLOTS; i++) {
         zfs_blk_cache_entry_t *e = &priv->blk_cache[i];
-        if (e->valid && e->vdev_id == vdev_id && e->dva_off == dva_off && e->lsize == lsize) {
-            uint8_t *copy = (uint8_t *)malloc(lsize);
-            if (!copy) return -ENOMEM;
-            memcpy(copy, e->data, lsize);
+        if (e->valid && e->vdev_id == vdev_id && e->dva_off == dva_off &&
+            e->lsize == lsize && e->birth == birth && e->is_gang == is_gang) {
             e->lru_tick = ++priv->blk_cache_tick;
-            *out_buf = copy;
+            e->pin++;
+            out_ref->data = e->data;
+            out_ref->len = lsize;
+            out_ref->cache_slot = (int)i;
             return 1;
         }
     }
     return 0;
 }
 
-static void zfs_blk_cache_store(
+/* Takes ownership of `owned_data` if cached into an unpinned slot; otherwise returns heap-owned ref. */
+static void zfs_blk_cache_adopt(
     zfs_priv_t *priv,
     uint32_t vdev_id,
     uint64_t dva_off,
     size_t lsize,
-    const uint8_t *data
+    uint64_t birth,
+    uint8_t is_gang,
+    uint8_t *owned_data,
+    zfs_blk_ref_t *out_ref
 ) {
-    size_t victim = 0;
+    if (!priv || lsize > ZFS_BLK_CACHE_MAX_SIZE) {
+        out_ref->data = owned_data;
+        out_ref->len = lsize;
+        out_ref->cache_slot = -1;
+        return;
+    }
+
+    int victim = -1;
     uint64_t best_tick = UINT64_MAX;
     for (size_t i = 0; i < ZFS_BLK_CACHE_SLOTS; i++) {
         zfs_blk_cache_entry_t *e = &priv->blk_cache[i];
+        if (e->pin > 0) continue;
         if (!e->valid) {
-            victim = i;
+            victim = (int)i;
             break;
         }
         if (e->lru_tick < best_tick) {
             best_tick = e->lru_tick;
-            victim = i;
+            victim = (int)i;
         }
     }
-    zfs_blk_cache_entry_t *slot = &priv->blk_cache[victim];
-    if (!slot->data || slot->lsize != lsize) {
-        uint8_t *nbuf = (uint8_t *)malloc(lsize);
-        if (!nbuf) return;
-        free(slot->data);
-        slot->data = nbuf;
+
+    if (victim < 0) {
+        out_ref->data = owned_data;
+        out_ref->len = lsize;
+        out_ref->cache_slot = -1;
+        return;
     }
-    memcpy(slot->data, data, lsize);
+
+    zfs_blk_cache_entry_t *slot = &priv->blk_cache[victim];
+    free(slot->data);
+    slot->data = owned_data;
     slot->valid = 1;
+    slot->pin = 1;
     slot->vdev_id = vdev_id;
     slot->dva_off = dva_off;
+    slot->birth = birth;
+    slot->is_gang = is_gang;
     slot->lsize = lsize;
     slot->lru_tick = ++priv->blk_cache_tick;
+
+    out_ref->data = slot->data;
+    out_ref->len = lsize;
+    out_ref->cache_slot = victim;
 }
 
 static int zfs_bp_is_le(const uint8_t bp[128], int pool_is_le) {
@@ -1123,14 +1165,75 @@ static int zfs_read_vdev_raw(
     return -EIO;
 }
 
+static int zfs_bp_is_hole(const uint8_t bp[128], int pool_is_le) {
+    int le = zfs_bp_is_le(bp, pool_is_le);
+    uint64_t prop = zfs_u64(bp + 48U, le);
+    if ((prop >> 39) & 1ULL) return 0; /* Embedded BP is never a hole */
+    uint64_t dva0_w0 = zfs_u64(bp + 0U, le);
+    uint64_t dva1_w0 = zfs_u64(bp + 16U, le);
+    uint64_t dva2_w0 = zfs_u64(bp + 32U, le);
+    return ((dva0_w0 & 0xFFFFFFULL) == 0ULL &&
+            (dva1_w0 & 0xFFFFFFULL) == 0ULL &&
+            (dva2_w0 & 0xFFFFFFULL) == 0ULL);
+}
+
+static void zfs_put_u64(uint8_t *dst, uint64_t v, int le) {
+    if (le) {
+        for (int b = 0; b < 8; b++) dst[b] = (uint8_t)((v >> (b * 8)) & 0xFFULL);
+    } else {
+        for (int b = 0; b < 8; b++) dst[7 - b] = (uint8_t)((v >> (b * 8)) & 0xFFULL);
+    }
+}
+
+/* Verify optional embedded zio_eck_t on a 512-byte gang block header when ZEC_MAGIC is present. */
+static int zfs_verify_gang_header_cksum(
+    const uint8_t gbh[512],
+    uint32_t vdev_id,
+    uint64_t dva_off,
+    uint64_t gang_txg
+) {
+    uint64_t magic_le = lfs_le64(gbh + 472U);
+    uint64_t magic_be = lfs_be64(gbh + 472U);
+    int gbh_le;
+    if (magic_le == ZFS_ZEC_MAGIC) {
+        gbh_le = 1;
+    } else if (magic_be == ZFS_ZEC_MAGIC) {
+        gbh_le = 0;
+    } else {
+        /* No embedded ZEC_MAGIC present; fall back to parent BP checksum over reassembled payload */
+        return 0;
+    }
+
+    uint64_t expected[4] = {
+        zfs_u64(gbh + 480U, gbh_le),
+        zfs_u64(gbh + 488U, gbh_le),
+        zfs_u64(gbh + 496U, gbh_le),
+        zfs_u64(gbh + 504U, gbh_le)
+    };
+    uint8_t tmp[512];
+    memcpy(tmp, gbh, sizeof(tmp));
+    zfs_put_u64(tmp + 480U, (uint64_t)vdev_id, gbh_le);
+    zfs_put_u64(tmp + 488U, dva_off, gbh_le);
+    zfs_put_u64(tmp + 496U, gang_txg, gbh_le);
+    zfs_put_u64(tmp + 504U, 0ULL, gbh_le);
+
+    uint64_t got[4];
+    zfs_sha256_cksum(tmp, sizeof(tmp), got);
+    return (got[0] == expected[0] && got[1] == expected[1] &&
+            got[2] == expected[2] && got[3] == expected[3]) ? 0 : -EIO;
+}
+
 static int zfs_read_bp_depth(
     const legacyfs_t *fs,
     const uint8_t bp[128],
     int pool_is_le,
     int gang_depth,
-    uint8_t **out_buf,
-    size_t *out_lsize
+    zfs_blk_ref_t *out_ref
 ) {
+    out_ref->data = NULL;
+    out_ref->len = 0;
+    out_ref->cache_slot = -1;
+
     if (gang_depth > 3) return -ELOOP;
     zfs_priv_t *priv = (zfs_priv_t *)fs->priv;
     int le = zfs_bp_is_le(bp, pool_is_le);
@@ -1147,10 +1250,11 @@ static int zfs_read_bp_depth(
         uint8_t comp = (uint8_t)((prop >> 32) & 0x7FULL);
         if (psize > 112U || lsize == 0 || lsize > ZFS_MAX_BLOCK_SIZE) return -EIO;
 
+        /* OpenZFS BPE payload: 14 words = 112 bytes, skipping word 6 (blk_prop) and word 10 (blk_birth) */
         uint8_t raw_emb[112];
         size_t wp = 0;
-        for (int w = 0; w < 15; w++) {
-            if (w == 6) continue;
+        for (int w = 0; w < 16; w++) {
+            if (w == 6 || w == 10) continue;
             uint64_t val = zfs_u64(bp + (size_t)w * 8U, le);
             for (int b = 0; b < 8; b++) {
                 raw_emb[wp++] = (uint8_t)((val >> (b * 8)) & 0xFFULL);
@@ -1163,39 +1267,49 @@ static int zfs_read_bp_depth(
             free(dst);
             return drc;
         }
-        *out_buf = dst;
-        *out_lsize = lsize;
+        out_ref->data = dst;
+        out_ref->len = lsize;
+        out_ref->cache_slot = -1;
         return 0;
     }
 
-    /* Check hole block */
+    /* Check hole block (all 3 DVAs empty) */
     uint64_t dva0_w0 = zfs_u64(bp + 0U, le);
     uint64_t dva1_w0 = zfs_u64(bp + 16U, le);
     uint64_t dva2_w0 = zfs_u64(bp + 32U, le);
-    uint64_t birth = zfs_u64(bp + 72U, le);
+    uint64_t phys_birth = zfs_u64(bp + 72U, le);
+    uint64_t birth = zfs_u64(bp + 80U, le); /* blk_birth_word[1] (logical birth) at +80 */
+    uint64_t gang_txg = phys_birth ? phys_birth : birth;
+
     size_t lsize = ((size_t)(prop & 0xFFFFULL) + 1U) << 9;
     size_t psize = ((size_t)((prop >> 16) & 0xFFFFULL) + 1U) << 9;
     if (lsize == 0 || lsize > ZFS_MAX_BLOCK_SIZE || psize == 0 || psize > ZFS_MAX_BLOCK_SIZE) {
         return -EIO;
     }
 
-    if (birth == 0 && (dva0_w0 & 0xFFFFFFULL) == 0 && (dva1_w0 & 0xFFFFFFULL) == 0 && (dva2_w0 & 0xFFFFFFULL) == 0) {
+    if ((dva0_w0 & 0xFFFFFFULL) == 0ULL &&
+        (dva1_w0 & 0xFFFFFFULL) == 0ULL &&
+        (dva2_w0 & 0xFFFFFFULL) == 0ULL) {
         uint8_t *dst = (uint8_t *)calloc(1, lsize);
         if (!dst) return -ENOMEM;
-        *out_buf = dst;
-        *out_lsize = lsize;
+        out_ref->data = dst;
+        out_ref->len = lsize;
+        out_ref->cache_slot = -1;
         return 0;
     }
 
-    int can_cache = (priv != NULL && (dva0_w0 & 0xFFFFFFULL) != 0 && lsize <= ZFS_BLK_CACHE_MAX_SIZE);
-    uint32_t cache_vdev = (uint32_t)(dva0_w0 >> 32);
-    uint64_t cache_off = (zfs_u64(bp + 8U, le) & ~(1ULL << 63)) << 9;
-    if (can_cache) {
-        int hit = zfs_blk_cache_lookup(priv, cache_vdev, cache_off, lsize, out_buf);
-        if (hit < 0) return hit;
-        if (hit > 0) {
-            *out_lsize = lsize;
-            return 0;
+    /* Check pinned block cache against any populated DVA */
+    if (priv != NULL && lsize <= ZFS_BLK_CACHE_MAX_SIZE) {
+        for (int d = 0; d < 3; d++) {
+            uint64_t w0 = zfs_u64(bp + (size_t)d * 16U, le);
+            if ((w0 & 0xFFFFFFULL) == 0ULL) continue;
+            uint64_t w1 = zfs_u64(bp + (size_t)d * 16U + 8U, le);
+            uint32_t vid = (uint32_t)(w0 >> 32);
+            uint8_t is_gang_bit = (uint8_t)((w1 >> 63) & 1ULL);
+            uint64_t off = (w1 & ~(1ULL << 63)) << 9;
+            if (zfs_blk_cache_lookup(priv, vid, off, lsize, birth, is_gang_bit, out_ref) > 0) {
+                return 0;
+            }
         }
     }
 
@@ -1212,12 +1326,12 @@ static int zfs_read_bp_depth(
     for (int d = 0; d < 3; d++) {
         uint64_t w0 = zfs_u64(bp + (size_t)d * 16U, le);
         uint64_t w1 = zfs_u64(bp + (size_t)d * 16U + 8U, le);
-        if ((w0 & 0xFFFFFFULL) == 0) continue;
+        if ((w0 & 0xFFFFFFULL) == 0ULL) continue;
         uint32_t vdev_id = (uint32_t)(w0 >> 32);
         if (vdev_id >= ZFS_MAX_TOP_VDEVS || !priv || !priv->top_vdevs[vdev_id].present) continue;
         const zfs_top_vdev_t *tv = &priv->top_vdevs[vdev_id];
 
-        int is_gang = (int)((w1 >> 63) & 1ULL);
+        uint8_t is_gang = (uint8_t)((w1 >> 63) & 1ULL);
         uint64_t dva_off = (w1 & ~(1ULL << 63)) << 9;
         if (dva_off > UINT64_MAX - ZFS_VDEV_HEADER_SIZE) continue;
 
@@ -1225,36 +1339,43 @@ static int zfs_read_bp_depth(
             uint8_t gbh[512];
             uint64_t dummy_ck[4] = { 0, 0, 0, 0 };
             if (zfs_read_vdev_raw(fs, tv, dva_off, sizeof(gbh), 0, 2U, le, dummy_ck, gbh) != 0) continue;
+            if (zfs_verify_gang_header_cksum(gbh, vdev_id, dva_off, gang_txg) != 0) {
+                last_err = -EIO;
+                continue;
+            }
             uint8_t *gcomp = (uint8_t *)calloc(1, psize);
             if (!gcomp) return -ENOMEM;
             size_t gpos = 0;
             int gok = 1;
             for (int g = 0; g < 3 && gpos < psize; g++) {
                 const uint8_t *sub_bp = gbh + (size_t)g * 128U;
-                if (zfs_u64(sub_bp, le) == 0 && zfs_u64(sub_bp + 72U, le) == 0) continue;
-                uint8_t *part = NULL;
-                size_t part_len = 0;
-                if (zfs_read_bp_depth(fs, sub_bp, le, gang_depth + 1, &part, &part_len) != 0) {
+                if (zfs_bp_is_hole(sub_bp, le)) continue;
+                zfs_blk_ref_t part_ref;
+                if (zfs_read_bp_depth(fs, sub_bp, le, gang_depth + 1, &part_ref) != 0) {
                     gok = 0;
                     break;
                 }
-                size_t take = (part_len < psize - gpos) ? part_len : (psize - gpos);
-                memcpy(gcomp + gpos, part, take);
+                size_t take = (part_ref.len < psize - gpos) ? part_ref.len : (psize - gpos);
+                memcpy(gcomp + gpos, part_ref.data, take);
                 gpos += take;
-                free(part);
+                zfs_blk_ref_put(priv, &part_ref);
             }
-            if (!gok) {
+            if (!gok || gpos < psize) {
                 free(gcomp);
+                last_err = -EIO;
+                continue;
+            }
+            if (zfs_verify_cksum(gcomp, psize, cksum_alg, le, expected_ck) != 0) {
+                free(gcomp);
+                last_err = -EIO;
                 continue;
             }
             uint8_t *dst = (uint8_t *)malloc(lsize);
             if (!dst) { free(gcomp); return -ENOMEM; }
-            last_err = zfs_decompress_buf(comp, gcomp, gpos, dst, lsize);
+            last_err = zfs_decompress_buf(comp, gcomp, psize, dst, lsize);
             free(gcomp);
             if (last_err == 0) {
-                if (can_cache) zfs_blk_cache_store(priv, cache_vdev, cache_off, lsize, dst);
-                *out_buf = dst;
-                *out_lsize = lsize;
+                zfs_blk_cache_adopt(priv, vdev_id, dva_off, lsize, birth, 1U, dst, out_ref);
                 return 0;
             }
             free(dst);
@@ -1276,9 +1397,7 @@ static int zfs_read_bp_depth(
         last_err = zfs_decompress_buf(comp, pbuf, psize, dst, lsize);
         free(pbuf);
         if (last_err == 0) {
-            if (can_cache) zfs_blk_cache_store(priv, cache_vdev, cache_off, lsize, dst);
-            *out_buf = dst;
-            *out_lsize = lsize;
+            zfs_blk_cache_adopt(priv, vdev_id, dva_off, lsize, birth, 0U, dst, out_ref);
             return 0;
         }
         free(dst);
@@ -1291,10 +1410,9 @@ static int zfs_read_bp(
     const legacyfs_t *fs,
     const uint8_t bp[128],
     int pool_is_le,
-    uint8_t **out_buf,
-    size_t *out_lsize
+    zfs_blk_ref_t *out_ref
 ) {
-    return zfs_read_bp_depth(fs, bp, pool_is_le, 0, out_buf, out_lsize);
+    return zfs_read_bp_depth(fs, bp, pool_is_le, 0, out_ref);
 }
 
 /* Read logical block `blkid` of a 512-byte dnode_phys_t */
@@ -1303,9 +1421,13 @@ static int zfs_read_dnode_blk(
     const uint8_t dnp[ZFS_DNODE_SIZE],
     int le,
     uint64_t blkid,
-    uint8_t **out_buf,
-    size_t *out_len
+    zfs_blk_ref_t *out_ref
 ) {
+    out_ref->data = NULL;
+    out_ref->len = 0;
+    out_ref->cache_slot = -1;
+
+    zfs_priv_t *priv = (zfs_priv_t *)fs->priv;
     uint8_t ind_shift = dnp[1];
     uint8_t nlevels = dnp[2];
     uint8_t nblkptr = dnp[3];
@@ -1319,20 +1441,22 @@ static int zfs_read_dnode_blk(
     if (blkid > maxblkid) {
         uint8_t *zeros = (uint8_t *)calloc(1, datablksz);
         if (!zeros) return -ENOMEM;
-        *out_buf = zeros;
-        *out_len = datablksz;
+        out_ref->data = zeros;
+        out_ref->len = datablksz;
+        out_ref->cache_slot = -1;
         return 0;
     }
 
     if (nlevels == 1U) {
-        if (blkid >= nblkptr) {
+        if (blkid >= nblkptr || zfs_bp_is_hole(dnp + 64U + (size_t)blkid * 128U, le)) {
             uint8_t *zeros = (uint8_t *)calloc(1, datablksz);
             if (!zeros) return -ENOMEM;
-            *out_buf = zeros;
-            *out_len = datablksz;
+            out_ref->data = zeros;
+            out_ref->len = datablksz;
+            out_ref->cache_slot = -1;
             return 0;
         }
-        return zfs_read_bp(fs, dnp + 64U + (size_t)blkid * 128U, le, out_buf, out_len);
+        return zfs_read_bp(fs, dnp + 64U + (size_t)blkid * 128U, le, out_ref);
     }
 
     if (ind_shift < 10U || ind_shift > 20U) ind_shift = 17U;
@@ -1348,22 +1472,39 @@ static int zfs_read_dnode_blk(
     memcpy(cur_bp, dnp + 64U + (size_t)top_idx * 128U, 128U);
 
     for (int lvl = (int)nlevels - 1; lvl >= 1; lvl--) {
-        uint8_t *ibuf = NULL;
-        size_t ilen = 0;
-        int rc = zfs_read_bp(fs, cur_bp, le, &ibuf, &ilen);
+        if (zfs_bp_is_hole(cur_bp, le)) {
+            uint8_t *zeros = (uint8_t *)calloc(1, datablksz);
+            if (!zeros) return -ENOMEM;
+            out_ref->data = zeros;
+            out_ref->len = datablksz;
+            out_ref->cache_slot = -1;
+            return 0;
+        }
+
+        zfs_blk_ref_t iref;
+        int rc = zfs_read_bp(fs, cur_bp, le, &iref);
         if (rc != 0) return rc;
 
         uint32_t shift = (uint32_t)(lvl - 1) * epb_shift;
         uint64_t slot = (blkid >> shift) & (epb - 1ULL);
-        if ((slot + 1ULL) * 128ULL > ilen) {
-            free(ibuf);
+        if ((slot + 1ULL) * 128ULL > iref.len) {
+            zfs_blk_ref_put(priv, &iref);
             return -EIO;
         }
-        memcpy(cur_bp, ibuf + (size_t)slot * 128U, 128U);
-        free(ibuf);
+        memcpy(cur_bp, iref.data + (size_t)slot * 128U, 128U);
+        zfs_blk_ref_put(priv, &iref);
     }
 
-    return zfs_read_bp(fs, cur_bp, le, out_buf, out_len);
+    if (zfs_bp_is_hole(cur_bp, le)) {
+        uint8_t *zeros = (uint8_t *)calloc(1, datablksz);
+        if (!zeros) return -ENOMEM;
+        out_ref->data = zeros;
+        out_ref->len = datablksz;
+        out_ref->cache_slot = -1;
+        return 0;
+    }
+
+    return zfs_read_bp(fs, cur_bp, le, out_ref);
 }
 
 static int zfs_load_obj_dnode(
@@ -1373,6 +1514,7 @@ static int zfs_load_obj_dnode(
     uint64_t obj_id,
     uint8_t out_dnp[ZFS_DNODE_SIZE]
 ) {
+    (void)use_zpl_cache;
     zfs_priv_t *p = (zfs_priv_t *)fs->priv;
     int le = p->pool_is_le;
     uint16_t blkszsec = zfs_u16(os_buf + 8U, le);
@@ -1383,31 +1525,16 @@ static int zfs_load_obj_dnode(
     uint64_t blkid = obj_id / dnodes_per_blk;
     size_t slot_off = (size_t)(obj_id % dnodes_per_blk) * ZFS_DNODE_SIZE;
 
-    if (use_zpl_cache && p->has_dn_cache && p->cached_dn_blkid == blkid && slot_off + ZFS_DNODE_SIZE <= p->cached_dn_len) {
-        memcpy(out_dnp, p->cached_dn_buf + slot_off, ZFS_DNODE_SIZE);
-        if (out_dnp[0] == 0) return -ENOENT;
-        return 0;
-    }
-
-    uint8_t *blk = NULL;
-    size_t blk_len = 0;
-    int rc = zfs_read_dnode_blk(fs, os_buf, le, blkid, &blk, &blk_len);
+    zfs_blk_ref_t ref;
+    int rc = zfs_read_dnode_blk(fs, os_buf, le, blkid, &ref);
     if (rc != 0) return rc;
-    if (slot_off + ZFS_DNODE_SIZE > blk_len) {
-        free(blk);
+    if (slot_off + ZFS_DNODE_SIZE > ref.len) {
+        zfs_blk_ref_put(p, &ref);
         return -ENOENT;
     }
 
-    memcpy(out_dnp, blk + slot_off, ZFS_DNODE_SIZE);
-    if (use_zpl_cache) {
-        free(p->cached_dn_buf);
-        p->cached_dn_buf = blk;
-        p->cached_dn_len = blk_len;
-        p->cached_dn_blkid = blkid;
-        p->has_dn_cache = 1;
-    } else {
-        free(blk);
-    }
+    memcpy(out_dnp, ref.data + slot_off, ZFS_DNODE_SIZE);
+    zfs_blk_ref_put(p, &ref);
 
     if (out_dnp[0] == 0) return -ENOENT;
     return 0;
@@ -1422,29 +1549,6 @@ typedef int (*zfs_zap_cb)(
     const uint8_t *raw_val,
     uint64_t first_u64
 );
-
-static int zfs_fatzap_read_array(
-    const uint8_t *chunks,
-    size_t num_chunks,
-    uint16_t start_chunk,
-    size_t total_bytes,
-    uint8_t *dst
-) {
-    size_t done = 0;
-    uint16_t cur = start_chunk;
-    size_t guard = 0;
-    while (done < total_bytes) {
-        if (cur >= num_chunks || ++guard > num_chunks) return -EIO;
-        const uint8_t *ch = chunks + (size_t)cur * 24U;
-        if (ch[0] != 251U) return -EIO; /* ZAP_CHUNK_ARRAY */
-        size_t take = (total_bytes - done < 21U) ? (total_bytes - done) : 21U;
-        memcpy(dst + done, ch + 1U, take);
-        done += take;
-        cur = zfs_u16(ch + 22U, 1); /* Wait: leaf endianness handled by caller */
-        if (done < total_bytes && cur == 0xFFFFU) return -EIO;
-    }
-    return 0;
-}
 
 static int zfs_fatzap_parse_leaf(const uint8_t *leaf, size_t bs, int le, zfs_zap_cb cb, void *ctx, int *stopped) {
     if (bs < 128U || zfs_u64(leaf, le) != ZFS_ZBT_LEAF) return 0;
@@ -1489,6 +1593,7 @@ static int zfs_fatzap_parse_leaf(const uint8_t *leaf, size_t bs, int le, zfs_zap
         name[256] = '\0';
 
         uint8_t vbuf[1024];
+        memset(vbuf, 0, sizeof(vbuf));
         size_t vdone = 0;
         uint16_t vcur = val_chunk;
         size_t vguard = 0;
@@ -1516,7 +1621,6 @@ static int zfs_fatzap_parse_leaf(const uint8_t *leaf, size_t bs, int le, zfs_zap
             return 0;
         }
     }
-    (void)zfs_fatzap_read_array;
     return 0;
 }
 
@@ -1527,19 +1631,19 @@ static int zfs_zap_iterate(
     zfs_zap_cb cb,
     void *ctx
 ) {
-    uint8_t *blk0 = NULL;
-    size_t len0 = 0;
-    int rc = zfs_read_dnode_blk(fs, dnp, le, 0ULL, &blk0, &len0);
+    zfs_priv_t *priv = (zfs_priv_t *)fs->priv;
+    zfs_blk_ref_t blk0;
+    int rc = zfs_read_dnode_blk(fs, dnp, le, 0ULL, &blk0);
     if (rc != 0) return rc;
-    if (len0 < 64U) {
-        free(blk0);
+    if (blk0.len < 64U) {
+        zfs_blk_ref_put(priv, &blk0);
         return -EIO;
     }
 
-    uint64_t btype = zfs_u64(blk0, le);
+    uint64_t btype = zfs_u64(blk0.data, le);
     if (btype == ZFS_ZBT_MICRO) {
-        for (size_t off = 64U; off + 64U <= len0; off += 64U) {
-            const uint8_t *ent = blk0 + off;
+        for (size_t off = 64U; off + 64U <= blk0.len; off += 64U) {
+            const uint8_t *ent = blk0.data + off;
             if (ent[14] == '\0') continue;
             char name[51];
             memcpy(name, ent + 14U, 50U);
@@ -1551,26 +1655,25 @@ static int zfs_zap_iterate(
                 break;
             }
         }
-        free(blk0);
+        zfs_blk_ref_put(priv, &blk0);
         return 0;
     }
 
     if (btype != ZFS_ZBT_HEADER) {
-        free(blk0);
+        zfs_blk_ref_put(priv, &blk0);
         return -EIO;
     }
-    free(blk0);
+    zfs_blk_ref_put(priv, &blk0);
 
     uint64_t maxblkid = zfs_u64(dnp + 16U, le);
     if (maxblkid > 8192ULL) maxblkid = 8192ULL;
     int stopped = 0;
     for (uint64_t bid = 1ULL; bid <= maxblkid && !stopped; bid++) {
-        uint8_t *lblk = NULL;
-        size_t llen = 0;
-        rc = zfs_read_dnode_blk(fs, dnp, le, bid, &lblk, &llen);
+        zfs_blk_ref_t lblk;
+        rc = zfs_read_dnode_blk(fs, dnp, le, bid, &lblk);
         if (rc != 0) return rc;
-        rc = zfs_fatzap_parse_leaf(lblk, llen, le, cb, ctx, &stopped);
-        free(lblk);
+        rc = zfs_fatzap_parse_leaf(lblk.data, lblk.len, le, cb, ctx, &stopped);
+        zfs_blk_ref_put(priv, &lblk);
         if (rc != 0) return rc;
     }
     return 0;
@@ -1783,19 +1886,19 @@ static int zfs_mount(legacyfs_t *fs) {
 
                 uint64_t txg = zfs_u64(ub + 16U, le);
                 if (txg == 0 || (found_mos && txg <= best_txg)) continue;
+                if (zfs_bp_is_hole(ub + 40U, le)) continue;
 
-                uint8_t *mos_buf = NULL;
-                size_t mos_len = 0;
-                if (zfs_read_bp(fs, ub + 40U, le, &mos_buf, &mos_len) == 0 && mos_len >= ZFS_DNODE_SIZE) {
+                zfs_blk_ref_t mos_ref;
+                if (zfs_read_bp(fs, ub + 40U, le, &mos_ref) == 0 && mos_ref.len >= ZFS_DNODE_SIZE) {
                     memset(p->mos_os, 0, sizeof(p->mos_os));
-                    memcpy(p->mos_os, mos_buf, mos_len < sizeof(p->mos_os) ? mos_len : sizeof(p->mos_os));
-                    free(mos_buf);
+                    memcpy(p->mos_os, mos_ref.data, mos_ref.len < sizeof(p->mos_os) ? mos_ref.len : sizeof(p->mos_os));
+                    zfs_blk_ref_put(p, &mos_ref);
                     best_txg = txg;
                     p->pool_is_le = le;
                     p->ub_txg = txg;
                     found_mos = 1;
                 } else {
-                    free(mos_buf);
+                    zfs_blk_ref_put(p, &mos_ref);
                 }
             }
         }
@@ -1834,16 +1937,15 @@ static int zfs_mount(legacyfs_t *fs) {
     const uint8_t *ds_bonus = zfs_dnode_bonus(ds_dnp, p->pool_is_le, &ds_blen);
     if (!ds_bonus || ds_blen < 256U) { rc = -EIO; goto fail; }
 
-    uint8_t *zpl_buf = NULL;
-    size_t zpl_len = 0;
-    rc = zfs_read_bp(fs, ds_bonus + 128U, p->pool_is_le, &zpl_buf, &zpl_len);
-    if (rc != 0 || zpl_len < ZFS_DNODE_SIZE) {
-        free(zpl_buf);
+    zfs_blk_ref_t zpl_ref;
+    rc = zfs_read_bp(fs, ds_bonus + 128U, p->pool_is_le, &zpl_ref);
+    if (rc != 0 || zpl_ref.len < ZFS_DNODE_SIZE) {
+        zfs_blk_ref_put(p, &zpl_ref);
         if (rc == 0) rc = -EIO;
         goto fail;
     }
-    memcpy(p->zpl_os, zpl_buf, zpl_len < sizeof(p->zpl_os) ? zpl_len : sizeof(p->zpl_os));
-    free(zpl_buf);
+    memcpy(p->zpl_os, zpl_ref.data, zpl_ref.len < sizeof(p->zpl_os) ? zpl_ref.len : sizeof(p->zpl_os));
+    zfs_blk_ref_put(p, &zpl_ref);
 
     /* Read ZPL object 1 (MASTER_NODE): "ROOT" and optional "SA_ATTRS" */
     uint8_t mn_dnp[ZFS_DNODE_SIZE];
@@ -2047,11 +2149,10 @@ static int zfs_load_znode(legacyfs_t *fs, uint64_t ino, uint8_t out_dnp[ZFS_DNOD
         rc = zfs_decode_sa_region(p, bonus, blen, zi);
         if (rc != 0) return rc;
         if (out_dnp[7] & ZFS_DNODE_SPILL_FLAG) {
-            uint8_t *spill = NULL;
-            size_t spill_len = 0;
-            if (zfs_read_bp(fs, out_dnp + 384U, le, &spill, &spill_len) == 0) {
-                (void)zfs_decode_sa_region(p, spill, spill_len, zi);
-                free(spill);
+            zfs_blk_ref_t spill;
+            if (zfs_read_bp(fs, out_dnp + 384U, le, &spill) == 0) {
+                (void)zfs_decode_sa_region(p, spill.data, spill.len, zi);
+                zfs_blk_ref_put(p, &spill);
             }
         }
     }
@@ -2142,6 +2243,7 @@ static int zfs_read_dnode_bytes(
     size_t blksz = (size_t)zfs_u16(dnp + 8U, le) * 512U;
     if (blksz == 0) blksz = 512U;
 
+    zfs_priv_t *priv = (zfs_priv_t *)fs->priv;
     size_t done = 0;
     while (done < to_read) {
         uint64_t cur = offset + done;
@@ -2150,20 +2252,19 @@ static int zfs_read_dnode_bytes(
         size_t step = blksz - boff;
         if (step > to_read - done) step = to_read - done;
 
-        uint8_t *blk = NULL;
-        size_t blk_len = 0;
-        int rc = zfs_read_dnode_blk(fs, dnp, le, blkid, &blk, &blk_len);
+        zfs_blk_ref_t blk;
+        int rc = zfs_read_dnode_blk(fs, dnp, le, blkid, &blk);
         if (rc != 0) return rc;
 
-        if (boff >= blk_len) {
+        if (boff >= blk.len) {
             memset(dst + done, 0, step);
         } else {
-            size_t avail = blk_len - boff;
+            size_t avail = blk.len - boff;
             size_t cpy = step < avail ? step : avail;
-            memcpy(dst + done, blk + boff, cpy);
+            memcpy(dst + done, blk.data + boff, cpy);
             if (cpy < step) memset(dst + done + cpy, 0, step - cpy);
         }
-        free(blk);
+        zfs_blk_ref_put(priv, &blk);
         done += step;
     }
 

@@ -118,33 +118,61 @@ static inline size_t zstd_fbit_avail(const zstd_fbit_t *br) {
     return (br->bit_pos <= total) ? (total - br->bit_pos) : 0U;
 }
 
-static uint32_t zstd_fbit_peek(const zstd_fbit_t *br, unsigned nbits) {
+static inline uint32_t zstd_fbit_peek(const zstd_fbit_t *br, unsigned nbits) {
     if (nbits == 0U) return 0U;
-    uint32_t val = 0U;
-    for (unsigned i = 0U; i < nbits; i++) {
-        size_t bp = br->bit_pos + i;
-        size_t byte_i = bp >> 3;
-        if (byte_i < br->len) {
-            uint32_t bit = (uint32_t)((br->buf[byte_i] >> (bp & 7U)) & 1U);
-            val |= (bit << i);
+    size_t byte_i = br->bit_pos >> 3;
+    unsigned bit_off = (unsigned)(br->bit_pos & 7U);
+    uint64_t w = 0ULL;
+    if (byte_i + 8U <= br->len) {
+        w = lfs_le64(br->buf + byte_i);
+    } else if (byte_i < br->len) {
+        size_t rem = br->len - byte_i;
+        for (size_t k = 0U; k < rem; k++) {
+            w |= ((uint64_t)br->buf[byte_i + k]) << (k * 8U);
         }
     }
-    return val;
+    uint64_t mask = (nbits >= 32U) ? 0xFFFFFFFFULL : ((1ULL << nbits) - 1ULL);
+    return (uint32_t)((w >> bit_off) & mask);
 }
 
-static int zstd_fbit_read(zstd_fbit_t *br, unsigned nbits, uint32_t *out) {
+static inline int zstd_fbit_read(zstd_fbit_t *br, unsigned nbits, uint32_t *out) {
     if (nbits > 32U || zstd_fbit_avail(br) < nbits) return -EIO;
     *out = zstd_fbit_peek(br, nbits);
     br->bit_pos += nbits;
     return 0;
 }
 
-/* Backward MSB-first bit reader (used for Huffman streams, FSE weights, and sequences).
- * Bits are indexed from 0 (LSB of buf[0]) to total_bits - 1 (just below sentinel '1' in buf[len-1]). */
+/* Backward MSB-first 64-bit word-refill bit reader (Huffman streams, FSE weights, sequences).
+ * Valid bits are left-aligned at the MSB of `bit_buf`, with all lower bits guaranteed zero. */
 typedef struct {
     const uint8_t *buf;
+    size_t byte_pos;
+    uint64_t bit_buf;
+    unsigned bits_in_buf;
     size_t bits_left;
 } zstd_bbit_t;
+
+static inline void zstd_bbit_refill(zstd_bbit_t *br) {
+    if (br->byte_pos >= 8U && br->bits_in_buf <= 56U) {
+        unsigned can_load = (64U - br->bits_in_buf) >> 3;
+        unsigned add_bits = can_load << 3;
+        uint64_t raw = lfs_le64(br->buf + br->byte_pos - 8U);
+        if (add_bits == 64U) {
+            br->bit_buf = raw;
+        } else {
+            uint64_t mask = (~0ULL) << (64U - add_bits);
+            br->bit_buf |= (raw & mask) >> br->bits_in_buf;
+        }
+        br->byte_pos -= can_load;
+        br->bits_in_buf += add_bits;
+        return;
+    }
+    while (br->byte_pos > 0U && br->bits_in_buf <= 56U) {
+        br->byte_pos--;
+        br->bit_buf |= ((uint64_t)br->buf[br->byte_pos]) << (56U - br->bits_in_buf);
+        br->bits_in_buf += 8U;
+    }
+}
 
 static int zstd_bbit_init(zstd_bbit_t *br, const uint8_t *buf, size_t len) {
     if (!buf || len == 0U) return -EIO;
@@ -155,41 +183,39 @@ static int zstd_bbit_init(zstd_bbit_t *br, const uint8_t *buf, size_t len) {
         high_bit--;
     }
     br->buf = buf;
-    br->bits_left = (len - 1U) * 8U + high_bit;
+    br->byte_pos = len - 1U;
+    br->bits_in_buf = high_bit;
+    br->bit_buf = (high_bit > 0U)
+        ? (((uint64_t)last & ((1ULL << high_bit) - 1ULL)) << (64U - high_bit))
+        : 0ULL;
+    br->bits_left = br->byte_pos * 8U + high_bit;
+    zstd_bbit_refill(br);
     return 0;
 }
 
 /* Read `nbits` (0..32) from the top of the backward bitstream. Returns -EIO on underflow. */
-static int zstd_bbit_read(zstd_bbit_t *br, unsigned nbits, uint32_t *out) {
+static inline int zstd_bbit_read(zstd_bbit_t *br, unsigned nbits, uint32_t *out) {
     if (nbits == 0U) {
         *out = 0U;
         return 0;
     }
     if (nbits > 32U || br->bits_left < nbits) return -EIO;
-    uint32_t val = 0U;
-    size_t start = br->bits_left - nbits;
-    for (unsigned i = 0U; i < nbits; i++) {
-        size_t bp = start + i;
-        uint32_t bit = (uint32_t)((br->buf[bp >> 3] >> (bp & 7U)) & 1U);
-        val |= (bit << i);
+    if (br->bits_in_buf < nbits) {
+        zstd_bbit_refill(br);
     }
-    br->bits_left = start;
-    *out = val;
+    *out = (uint32_t)(br->bit_buf >> (64U - nbits));
+    br->bit_buf <<= nbits;
+    br->bits_in_buf -= nbits;
+    br->bits_left -= nbits;
     return 0;
 }
 
-/* Peek `nbits` (1..16) from the top of the backward bitstream, zero-padded on the LSB side if fewer remain. */
-static uint32_t zstd_bbit_peek_padded(const zstd_bbit_t *br, unsigned nbits) {
-    uint32_t val = 0U;
-    unsigned avail = (br->bits_left < nbits) ? (unsigned)br->bits_left : nbits;
-    unsigned shift = nbits - avail;
-    size_t start = br->bits_left - avail;
-    for (unsigned i = 0U; i < avail; i++) {
-        size_t bp = start + i;
-        uint32_t bit = (uint32_t)((br->buf[bp >> 3] >> (bp & 7U)) & 1U);
-        val |= (bit << (i + shift));
+/* Peek `nbits` (1..16) from the top of the backward bitstream, zero-padded on the LSB side. */
+static inline uint32_t zstd_bbit_peek_padded(zstd_bbit_t *br, unsigned nbits) {
+    if (br->bits_in_buf < nbits && br->byte_pos > 0U) {
+        zstd_bbit_refill(br);
     }
-    return val;
+    return (uint32_t)(br->bit_buf >> (64U - nbits));
 }
 
 static unsigned zstd_high_bit_u32(uint32_t v) {
@@ -514,6 +540,8 @@ static int zstd_huf_decode_stream(
         zstd_huf_entry_t e = htbl->entries[idx];
         if (e.nb_bits == 0U || e.nb_bits > br.bits_left) return -EIO;
         dst[out_pos++] = e.sym;
+        br.bit_buf <<= e.nb_bits;
+        br.bits_in_buf -= e.nb_bits;
         br.bits_left -= e.nb_bits;
     }
     return (out_pos == dst_len) ? 0 : -EIO;
@@ -567,16 +595,33 @@ static const uint8_t k_ml_bits[53] = {
 
 /* ---------- Frame State & Compressed Block Decoder ---------- */
 
+#define ZSTD_SMALL_LIT_SIZE     4096U
+
 typedef struct {
     uint64_t window_size;
+    size_t max_blk_size;
     size_t frame_start;
     uint64_t rep[3];
     zstd_huf_table_t huf;
     zstd_fse_table_t ll_tbl;
     zstd_fse_table_t of_tbl;
     zstd_fse_table_t ml_tbl;
-    uint8_t *lit_buf; /* 128 KiB scratch buffer for decoded literals */
+    uint8_t *lit_heap;
+    size_t lit_heap_cap;
+    uint8_t small_lit[ZSTD_SMALL_LIT_SIZE];
 } zstd_frame_state_t;
+
+static uint8_t *zstd_get_lit_buf(zstd_frame_state_t *st, size_t need) {
+    if (need <= ZSTD_SMALL_LIT_SIZE) return st->small_lit;
+    if (need > st->lit_heap_cap) {
+        size_t ncap = (need <= 16384U) ? 16384U : ((need <= 65536U) ? 65536U : ZSTD_MAX_BLOCK_SIZE);
+        uint8_t *nb = (uint8_t *)realloc(st->lit_heap, ncap);
+        if (!nb) return NULL;
+        st->lit_heap = nb;
+        st->lit_heap_cap = ncap;
+    }
+    return st->lit_heap;
+}
 
 static int zstd_load_seq_table(
     uint8_t mode,
@@ -641,7 +686,7 @@ static int zstd_decode_compressed_block(
             hdr_len = 3U;
         }
         pos += hdr_len;
-        if (lit_total > ZSTD_MAX_BLOCK_SIZE) return -EIO;
+        if (lit_total > st->max_blk_size) return -EIO;
 
         if (lit_type == 0U) {
             if (lit_total > blk_len - pos) return -EIO;
@@ -649,9 +694,13 @@ static int zstd_decode_compressed_block(
             pos += lit_total;
         } else {
             if (pos >= blk_len) return -EIO;
-            memset(st->lit_buf, blk[pos], lit_total);
+            uint8_t *lbuf = zstd_get_lit_buf(st, lit_total);
+            if (!lbuf) return -ENOMEM;
+            if (lit_total > 0U) {
+                memset(lbuf, blk[pos], lit_total);
+            }
             pos += 1U;
-            lits = st->lit_buf;
+            lits = lbuf;
         }
     } else { /* Compressed (2) or Treeless (3) Huffman literals */
         size_t hdr_len;
@@ -682,7 +731,7 @@ static int zstd_decode_compressed_block(
         }
 
         pos += hdr_len;
-        if (lit_total > ZSTD_MAX_BLOCK_SIZE || comp_size == 0U || comp_size > blk_len - pos) {
+        if (lit_total > st->max_blk_size || comp_size == 0U || comp_size > blk_len - pos) {
             return -EIO;
         }
 
@@ -699,9 +748,11 @@ static int zstd_decode_compressed_block(
 
         const uint8_t *streams = cdata + cpos;
         size_t streams_len = comp_size - cpos;
+        uint8_t *lbuf = zstd_get_lit_buf(st, lit_total);
+        if (!lbuf) return -ENOMEM;
 
         if (!four_streams) {
-            int rc = zstd_huf_decode_stream(&st->huf, streams, streams_len, st->lit_buf, lit_total);
+            int rc = zstd_huf_decode_stream(&st->huf, streams, streams_len, lbuf, lit_total);
             if (rc != 0) return rc;
         } else {
             if (streams_len < 6U || lit_total < 6U) return -EIO;
@@ -718,17 +769,17 @@ static int zstd_decode_compressed_block(
             size_t last_chunk = lit_total - chunk * 3U;
 
             const uint8_t *sp = streams + 6U;
-            if (zstd_huf_decode_stream(&st->huf, sp, s1, st->lit_buf, chunk) != 0) return -EIO;
+            if (zstd_huf_decode_stream(&st->huf, sp, s1, lbuf, chunk) != 0) return -EIO;
             sp += s1;
-            if (zstd_huf_decode_stream(&st->huf, sp, s2, st->lit_buf + chunk, chunk) != 0) return -EIO;
+            if (zstd_huf_decode_stream(&st->huf, sp, s2, lbuf + chunk, chunk) != 0) return -EIO;
             sp += s2;
-            if (zstd_huf_decode_stream(&st->huf, sp, s3, st->lit_buf + chunk * 2U, chunk) != 0) return -EIO;
+            if (zstd_huf_decode_stream(&st->huf, sp, s3, lbuf + chunk * 2U, chunk) != 0) return -EIO;
             sp += s3;
-            if (zstd_huf_decode_stream(&st->huf, sp, s4, st->lit_buf + chunk * 3U, last_chunk) != 0) return -EIO;
+            if (zstd_huf_decode_stream(&st->huf, sp, s4, lbuf + chunk * 3U, last_chunk) != 0) return -EIO;
         }
 
         pos += comp_size;
-        lits = st->lit_buf;
+        lits = lbuf;
     }
 
     /* 2. Sequences Section */
@@ -874,7 +925,7 @@ static int zstd_decode_compressed_block(
         /* Execute literals copy */
         if (lit_len > lit_total - lit_pos) return -EIO;
         if (lit_len > dst_cap - dst_pos) return -ENOSPC;
-        if ((dst_pos - blk_out_start) + lit_len > ZSTD_MAX_BLOCK_SIZE) return -EIO;
+        if ((dst_pos - blk_out_start) + lit_len > st->max_blk_size) return -EIO;
         if (lit_len > 0U) {
             memcpy(dst + dst_pos, lits + lit_pos, lit_len);
             lit_pos += lit_len;
@@ -885,11 +936,16 @@ static int zstd_decode_compressed_block(
         size_t avail_hist = dst_pos - st->frame_start;
         if (offset == 0ULL || offset > avail_hist || offset > st->window_size) return -EIO;
         if (match_len > dst_cap - dst_pos) return -ENOSPC;
-        if ((dst_pos - blk_out_start) + match_len > ZSTD_MAX_BLOCK_SIZE) return -EIO;
+        if ((dst_pos - blk_out_start) + match_len > st->max_blk_size) return -EIO;
 
         size_t mpos = dst_pos - (size_t)offset;
-        for (size_t k = 0U; k < match_len; k++) {
-            dst[dst_pos++] = dst[mpos + k];
+        if (offset >= match_len) {
+            memcpy(dst + dst_pos, dst + mpos, match_len);
+            dst_pos += match_len;
+        } else {
+            for (size_t k = 0U; k < match_len; k++) {
+                dst[dst_pos++] = dst[mpos + k];
+            }
         }
     }
 
@@ -898,7 +954,7 @@ static int zstd_decode_compressed_block(
     /* Copy trailing literals */
     size_t rem_lits = lit_total - lit_pos;
     if (rem_lits > dst_cap - dst_pos) return -ENOSPC;
-    if ((dst_pos - blk_out_start) + rem_lits > ZSTD_MAX_BLOCK_SIZE) return -EIO;
+    if ((dst_pos - blk_out_start) + rem_lits > st->max_blk_size) return -EIO;
     if (rem_lits > 0U) {
         memcpy(dst + dst_pos, lits + lit_pos, rem_lits);
         dst_pos += rem_lits;
@@ -910,6 +966,13 @@ static int zstd_decode_compressed_block(
 
 /* ---------- Public Frame Decompressor ---------- */
 
+static int zstd_all_zero_bytes(const uint8_t *buf, size_t len) {
+    for (size_t i = 0U; i < len; i++) {
+        if (buf[i] != 0U) return 0;
+    }
+    return 1;
+}
+
 int lfs_zstd_decompress(
     const uint8_t *src,
     size_t src_len,
@@ -920,13 +983,13 @@ int lfs_zstd_decompress(
     if (out_len) *out_len = 0U;
     if (!src || (!dst && dst_cap > 0U) || src_len < 4U) return -EINVAL;
 
-    zstd_frame_state_t *st = (zstd_frame_state_t *)calloc(1, sizeof(zstd_frame_state_t));
-    if (!st) return -ENOMEM;
-    st->lit_buf = (uint8_t *)malloc(ZSTD_MAX_BLOCK_SIZE);
-    if (!st->lit_buf) {
-        free(st);
-        return -ENOMEM;
-    }
+    zstd_frame_state_t st;
+    st.huf.valid = 0;
+    st.ll_tbl.valid = 0;
+    st.of_tbl.valid = 0;
+    st.ml_tbl.valid = 0;
+    st.lit_heap = NULL;
+    st.lit_heap_cap = 0U;
 
     size_t pos = 0U;
     size_t dst_pos = 0U;
@@ -935,7 +998,7 @@ int lfs_zstd_decompress(
 
     while (pos < src_len) {
         if (src_len - pos < 4U) {
-            if (decoded_frames > 0) break;
+            if (decoded_frames > 0 && zstd_all_zero_bytes(src + pos, src_len - pos)) break;
             rc = -EIO;
             break;
         }
@@ -958,8 +1021,8 @@ int lfs_zstd_decompress(
         }
 
         if (magic != ZSTD_MAGIC) {
-            /* Stop cleanly on sector-aligned zero padding after a decoded frame */
-            if (decoded_frames > 0) break;
+            /* Stop cleanly only on sector-aligned all-zero padding after a decoded frame */
+            if (decoded_frames > 0 && zstd_all_zero_bytes(src + pos, src_len - pos)) break;
             rc = -EIO;
             break;
         }
@@ -1045,15 +1108,18 @@ int lfs_zstd_decompress(
         }
 
         /* Reset per-frame decoding state */
-        st->window_size = window_size;
-        st->frame_start = dst_pos;
-        st->rep[0] = 1U;
-        st->rep[1] = 4U;
-        st->rep[2] = 8U;
-        st->huf.valid = 0;
-        st->ll_tbl.valid = 0;
-        st->of_tbl.valid = 0;
-        st->ml_tbl.valid = 0;
+        st.window_size = window_size;
+        st.max_blk_size = (window_size < (uint64_t)ZSTD_MAX_BLOCK_SIZE)
+            ? (size_t)window_size
+            : (size_t)ZSTD_MAX_BLOCK_SIZE;
+        st.frame_start = dst_pos;
+        st.rep[0] = 1U;
+        st.rep[1] = 4U;
+        st.rep[2] = 8U;
+        st.huf.valid = 0;
+        st.ll_tbl.valid = 0;
+        st.of_tbl.valid = 0;
+        st.ml_tbl.valid = 0;
 
         /* Decode data blocks */
         int last_block = 0;
@@ -1068,7 +1134,7 @@ int lfs_zstd_decompress(
             uint32_t btype = (bh >> 1) & 3U;
             size_t bsize = (size_t)(bh >> 3);
 
-            if (btype == 3U || bsize > ZSTD_MAX_BLOCK_SIZE) {
+            if (btype == 3U || bsize > st.max_blk_size) {
                 rc = -EIO;
                 break;
             }
@@ -1091,14 +1157,14 @@ int lfs_zstd_decompress(
                 }
             } else { /* Compressed block */
                 if (bsize == 0U || bsize > src_len - pos) { rc = -EIO; break; }
-                rc = zstd_decode_compressed_block(st, src + pos, bsize, dst, dst_cap, &dst_pos);
+                rc = zstd_decode_compressed_block(&st, src + pos, bsize, dst, dst_cap, &dst_pos);
                 if (rc != 0) break;
                 pos += bsize;
             }
         }
         if (rc != 0) break;
 
-        size_t frame_out = dst_pos - st->frame_start;
+        size_t frame_out = dst_pos - st.frame_start;
         if (has_fcs && frame_out != fcs) {
             rc = -EIO;
             break;
@@ -1108,7 +1174,9 @@ int lfs_zstd_decompress(
             if (src_len - pos < 4U) { rc = -EIO; break; }
             uint32_t expected_ck = lfs_le32(src + pos);
             pos += 4U;
-            uint32_t got_ck = zstd_xxhash64_low32(dst + st->frame_start, frame_out);
+            static const uint8_t k_empty_byte = 0U;
+            const uint8_t *ck_src = (frame_out > 0U) ? (dst + st.frame_start) : &k_empty_byte;
+            uint32_t got_ck = zstd_xxhash64_low32(ck_src, frame_out);
             if (got_ck != expected_ck) {
                 rc = -EIO;
                 break;
@@ -1118,8 +1186,7 @@ int lfs_zstd_decompress(
         decoded_frames++;
     }
 
-    free(st->lit_buf);
-    free(st);
+    free(st.lit_heap);
 
     if (rc != 0) return rc;
     if (decoded_frames == 0) return -EIO;
