@@ -350,7 +350,10 @@ int legacyfs_open_multi_io(
     for (size_t i = 0; i < device_count; i++) {
         if (!devices[i].read_fn) continue;
         prc = legacyfs_probe_io(devices[i].read_fn, devices[i].io_ctx, devices[i].size, &info);
-        if (prc == 0) break;
+        if (prc == 0) {
+            primary_idx = i;
+            break;
+        }
     }
     if (forced_kind != LEGACYFS_KIND_UNKNOWN) {
         info.kind = forced_kind;

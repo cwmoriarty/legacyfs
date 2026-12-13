@@ -8,6 +8,7 @@
  */
 #define SQFS_META_SIZE 8192U
 #define SQFS_COMP_ZLIB 1U
+#define SQFS_COMP_ZSTD 6U
 #define SQFS_INVALID_FRAG 0xFFFFFFFFU
 
 typedef struct {
@@ -36,6 +37,9 @@ static int sqfs_decompress_buf(uint16_t comp, const uint8_t *src, size_t src_len
         }
         *out_len = (size_t)dlen;
         return 0;
+    }
+    if (comp == SQFS_COMP_ZSTD) {
+        return lfs_zstd_decompress(src, src_len, dst, dst_cap, out_len);
     }
     return -ENOTSUP;
 }

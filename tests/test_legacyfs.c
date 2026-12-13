@@ -3638,11 +3638,11 @@ static void test_btrfs_v061_fixes(void) {
     put_le64(sb + 128, 256ULL);
     put_le32(sb + 144, 4096U);
     put_le32(sb + 148, nodesz);
-    put_le64(sb + 203, 1ULL); /* dev_item.devid = 1 */
+    put_le64(sb + 201, 1ULL); /* dev_item.devid = 1 at superblock +0xC9 */
 
     /* sys_chunk_array:
      * Chunk 0 (97B): SINGLE logical 0x100000..+64K -> phys 131072
-     * Chunk 1 (129B): RAID0 (type=1<<3, num_stripes=2) logical 0x200000..+64K -> must fail with -ENOTSUP
+     * Chunk 1 (129B): RAID0 (type=1<<3, num_stripes=2) logical 0x200000..+128K -> dev 1 present, dev 2 missing
      */
     put_le32(sb + 160, 97U + 129U);
     btrfs_put_key(sb + 811, 256ULL, 228U, 0x100000ULL);
@@ -3655,7 +3655,8 @@ static void test_btrfs_v061_fixes(void) {
 
     btrfs_put_key(sb + 811 + 97, 256ULL, 228U, 0x200000ULL);
     uint8_t *ch1 = sb + 811 + 97 + 17;
-    put_le64(ch1 + 0, 65536ULL);
+    put_le64(ch1 + 0, 131072ULL);
+    put_le64(ch1 + 16, 65536ULL);
     put_le64(ch1 + 24, 1ULL | (1ULL << 3)); /* DATA | RAID0 */
     put_le16(ch1 + 44, 2U);                 /* 2 stripes */
     put_le64(ch1 + 48 + 0, 1ULL); put_le64(ch1 + 48 + 8, 196608ULL);
@@ -3766,7 +3767,7 @@ static void test_btrfs_v061_fixes(void) {
     uint8_t er0[53]; memset(er0, 0, sizeof(er0));
     put_le64(er0 + 8, 4096ULL);
     er0[16] = 0U; er0[20] = 1U;
-    put_le64(er0 + 21, 0x200000ULL);
+    put_le64(er0 + 21, 0x210000ULL); /* stripe 1 on missing devid=2 */
     put_le64(er0 + 29, 4096ULL);
     put_le64(er0 + 37, 0ULL);
     put_le64(er0 + 45, 4096ULL);
@@ -3797,9 +3798,9 @@ static void test_btrfs_v061_fixes(void) {
     assert(legacyfs_read(fs, ino, 8190ULL, 4U, buf, &got) == 0 && got == 4U);
     assert(buf[0] == '2' && buf[1] == '2' && buf[2] == '3' && buf[3] == '3');
 
-    /* 4. Multi-device RAID0 chunk returns -ENOTSUP instead of corrupt stripe-0 data */
+    /* 4. Multi-device RAID0 chunk with missing stripe devid=2 returns -EIO */
     assert(legacyfs_lookup_path(fs, "/raid0.bin", &ino) == 0);
-    assert(legacyfs_read(fs, ino, 0, 64U, buf, &got) == -ENOTSUP);
+    assert(legacyfs_read(fs, ino, 0, 64U, buf, &got) == -EIO);
 
     /* 5. btrfs_walk_range error propagation: corrupt FS_TREE node level > 7 and reopen */
     legacyfs_close(fs);
@@ -3828,6 +3829,469 @@ static void test_btrfs_v061_fixes(void) {
     legacyfs_close(fs);
 
     free(img.data);
+}
+
+/* Helper: Castagnoli CRC32C (poly 0x82F63B78, matches Linux Btrfs csum_type == 0) */
+static uint32_t test_btrfs_crc32c(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ 0x82F63B78U) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+static uint8_t test_gf_mul2(uint8_t x) {
+    return (uint8_t)((x << 1) ^ ((x & 0x80U) ? 0x1dU : 0U));
+}
+
+/* Populate a multi-device Btrfs pool with CRC32C superblocks and B-tree nodes:
+ * - METADATA chunk at logical 0x100000 with `meta_profile`
+ * - DATA chunk at logical 0x200000 with `data_profile` (stripe_len = 4096)
+ * - File `/payload.bin` of length `payload_len` at logical 0x200000
+ */
+static void btrfs_build_pool(
+    mem_img_t disks[4],
+    size_t ndisks,
+    uint64_t meta_profile,
+    uint16_t meta_nstripes,
+    uint64_t data_profile,
+    uint16_t data_nstripes,
+    uint16_t data_sub_stripes,
+    const uint8_t *payload,
+    size_t payload_len
+) {
+    const uint32_t nodesz = 4096U;
+    const uint64_t stripe_len = 4096ULL;
+    const uint64_t meta_phys = 0x20000ULL;
+    const uint64_t data_phys = 0x40000ULL;
+    const size_t disk_sz = 512U * 1024U;
+    const uint8_t fsid[16] = {
+        0x42, 0x54, 0x52, 0x46, 0x53, 0x07, 0x00, 0xAA,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
+    };
+
+    for (size_t d = 0; d < ndisks; d++) {
+        disks[d].data = (uint8_t *)calloc(1, disk_sz);
+        disks[d].size = disk_sz;
+        assert(disks[d].data != NULL);
+    }
+
+    uint8_t rt[4096];
+    uint8_t ft[4096];
+    memset(rt, 0, sizeof(rt));
+    memset(ft, 0, sizeof(ft));
+
+    memcpy(rt + 32, fsid, 16);
+    put_le64(rt + 48, 0x100000ULL);
+    put_le64(rt + 80, 10ULL);
+    put_le64(rt + 88, 1ULL);
+    put_le32(rt + 96, 1U);
+    rt[100] = 0;
+    {
+        uint32_t rsz = 200U;
+        uint32_t roff = nodesz - 101U - rsz;
+        btrfs_put_key(rt + 101, 5ULL, 132U, 0ULL);
+        put_le32(rt + 101 + 17, roff);
+        put_le32(rt + 101 + 21, rsz);
+        put_le64(rt + 101 + roff + 168, 256ULL);
+        put_le64(rt + 101 + roff + 176, 0x101000ULL);
+    }
+    put_le32(rt + 0, test_btrfs_crc32c(rt + 32, nodesz - 32U));
+
+    memcpy(ft + 32, fsid, 16);
+    put_le64(ft + 48, 0x101000ULL);
+    put_le64(ft + 80, 10ULL);
+    put_le64(ft + 88, 5ULL);
+    put_le32(ft + 96, 4U);
+    ft[100] = 0;
+    {
+        uint32_t cur = nodesz - 101U;
+        uint8_t ino_buf[160];
+        #define BTRFS_PADD(idx, oid, kt, ko, ptr, len) do { \
+            cur -= (uint32_t)(len); \
+            memcpy(ft + 101U + cur, (ptr), (len)); \
+            uint8_t *itp = ft + 101U + (size_t)(idx) * 25U; \
+            btrfs_put_key(itp, (oid), (kt), (ko)); \
+            put_le32(itp + 17, cur); \
+            put_le32(itp + 21, (uint32_t)(len)); \
+        } while (0)
+
+        btrfs_put_inode(ino_buf, S_IFDIR | 0755, 64);
+        BTRFS_PADD(0, 256ULL, 1U, 0ULL, ino_buf, 160U);
+
+        uint8_t de[41]; memset(de, 0, sizeof(de));
+        btrfs_put_key(de, 257ULL, 1U, 0ULL);
+        put_le16(de + 27, 11); de[29] = 1; memcpy(de + 30, "payload.bin", 11);
+        BTRFS_PADD(1, 256ULL, 96U, 2ULL, de, sizeof(de));
+
+        btrfs_put_inode(ino_buf, S_IFREG | 0644, payload_len);
+        BTRFS_PADD(2, 257ULL, 1U, 0ULL, ino_buf, 160U);
+
+        uint8_t ext[53]; memset(ext, 0, sizeof(ext));
+        put_le64(ext + 8, payload_len);
+        ext[16] = 0U; ext[20] = 1U;
+        put_le64(ext + 21, 0x200000ULL);
+        put_le64(ext + 29, payload_len);
+        put_le64(ext + 37, 0ULL);
+        put_le64(ext + 45, payload_len);
+        BTRFS_PADD(3, 257ULL, 108U, 0ULL, ext, sizeof(ext));
+        #undef BTRFS_PADD
+    }
+    put_le32(ft + 0, test_btrfs_crc32c(ft + 32, nodesz - 32U));
+
+    if (meta_profile == (1ULL << 5)) {
+        memcpy(disks[0].data + meta_phys, rt, nodesz);
+        memcpy(disks[0].data + meta_phys + nodesz, ft, nodesz);
+        memcpy(disks[0].data + meta_phys + 0x10000U, rt, nodesz);
+        memcpy(disks[0].data + meta_phys + 0x10000U + nodesz, ft, nodesz);
+    } else {
+        for (uint16_t s = 0; s < meta_nstripes; s++) {
+            memcpy(disks[s].data + meta_phys, rt, nodesz);
+            memcpy(disks[s].data + meta_phys + nodesz, ft, nodesz);
+        }
+    }
+
+    if (data_profile == 0ULL || data_profile == (1ULL << 4) ||
+        data_profile == (1ULL << 9) || data_profile == (1ULL << 10)) {
+        for (uint16_t s = 0; s < data_nstripes; s++) {
+            memcpy(disks[s].data + data_phys, payload, payload_len);
+        }
+    } else if (data_profile == (1ULL << 5)) {
+        memcpy(disks[0].data + data_phys, payload, payload_len);
+        memcpy(disks[0].data + data_phys + 0x20000U, payload, payload_len);
+    } else if (data_profile == (1ULL << 3)) {
+        size_t nstripes_total = (payload_len + stripe_len - 1U) / stripe_len;
+        for (size_t sn = 0; sn < nstripes_total; sn++) {
+            size_t sidx = sn % data_nstripes;
+            size_t srow = sn / data_nstripes;
+            size_t off = sn * stripe_len;
+            size_t clen = (payload_len - off < stripe_len) ? (payload_len - off) : stripe_len;
+            memcpy(disks[sidx].data + data_phys + srow * stripe_len, payload + off, clen);
+        }
+    } else if (data_profile == (1ULL << 6)) {
+        size_t sub = data_sub_stripes ? data_sub_stripes : 2U;
+        size_t factor = data_nstripes / sub;
+        size_t nstripes_total = (payload_len + stripe_len - 1U) / stripe_len;
+        for (size_t sn = 0; sn < nstripes_total; sn++) {
+            size_t base = (sn % factor) * sub;
+            size_t srow = sn / factor;
+            size_t off = sn * stripe_len;
+            size_t clen = (payload_len - off < stripe_len) ? (payload_len - off) : stripe_len;
+            for (size_t m = 0; m < sub; m++) {
+                memcpy(disks[base + m].data + data_phys + srow * stripe_len, payload + off, clen);
+            }
+        }
+    } else if (data_profile == (1ULL << 7) || data_profile == (1ULL << 8)) {
+        size_t nparity = (data_profile == (1ULL << 8)) ? 2U : 1U;
+        size_t nr_data = data_nstripes - nparity;
+        size_t full_bytes = nr_data * stripe_len;
+        size_t nrows = (payload_len + full_bytes - 1U) / full_bytes;
+        for (size_t row = 0; row < nrows; row++) {
+            size_t rot = row % data_nstripes;
+            uint8_t pblk[4096];
+            uint8_t qblk[4096];
+            memset(pblk, 0, sizeof(pblk));
+            memset(qblk, 0, sizeof(qblk));
+
+            for (size_t si = 0; si < nr_data; si++) {
+                size_t d = nr_data - 1U - si;
+                uint8_t dblk[4096];
+                memset(dblk, 0, sizeof(dblk));
+                size_t loff = row * full_bytes + d * stripe_len;
+                if (loff < payload_len) {
+                    size_t clen = (payload_len - loff < stripe_len) ? (payload_len - loff) : stripe_len;
+                    memcpy(dblk, payload + loff, clen);
+                }
+                size_t sidx = (rot + d) % data_nstripes;
+                memcpy(disks[sidx].data + data_phys + row * stripe_len, dblk, stripe_len);
+                for (size_t k = 0; k < stripe_len; k++) {
+                    pblk[k] ^= dblk[k];
+                    qblk[k] = test_gf_mul2(qblk[k]) ^ dblk[k];
+                }
+            }
+            size_t p_sidx = (rot + nr_data) % data_nstripes;
+            memcpy(disks[p_sidx].data + data_phys + row * stripe_len, pblk, stripe_len);
+            if (nparity == 2U) {
+                size_t q_sidx = (rot + nr_data + 1U) % data_nstripes;
+                memcpy(disks[q_sidx].data + data_phys + row * stripe_len, qblk, stripe_len);
+            }
+        }
+    }
+
+    for (size_t d = 0; d < ndisks; d++) {
+        uint8_t *sb = disks[d].data + 65536U;
+        memcpy(sb + 32, fsid, 16);
+        put_le64(sb + 48, 65536ULL);
+        memcpy(sb + 64, "_BHRfS_M", 8);
+        put_le64(sb + 72, 10ULL);
+        put_le64(sb + 80, 0x100000ULL);
+        put_le64(sb + 112, disk_sz * ndisks);
+        put_le64(sb + 120, 65536ULL);
+        put_le64(sb + 128, 6ULL);
+        put_le64(sb + 136, ndisks);
+        put_le32(sb + 144, 4096U);
+        put_le32(sb + 148, nodesz);
+        put_le16(sb + 196, 0U);
+        put_le64(sb + 201, (uint64_t)(d + 1U));
+        strcpy((char *)sb + 299, "BTRFS_RAID");
+
+        size_t pos = 0;
+        size_t m_item_len = 48U + (size_t)meta_nstripes * 32U;
+        btrfs_put_key(sb + 811U + pos, 256ULL, 228U, 0x100000ULL);
+        uint8_t *mch = sb + 811U + pos + 17U;
+        put_le64(mch + 0, 65536ULL);
+        put_le64(mch + 16, stripe_len);
+        put_le64(mch + 24, 4ULL | meta_profile);
+        put_le16(mch + 44, meta_nstripes);
+        put_le16(mch + 46, 1U);
+        for (uint16_t s = 0; s < meta_nstripes; s++) {
+            uint64_t devid = (meta_profile == (1ULL << 5)) ? 1ULL : (uint64_t)(s + 1U);
+            uint64_t off = (meta_profile == (1ULL << 5) && s == 1U) ? (meta_phys + 0x10000ULL) : meta_phys;
+            put_le64(mch + 48U + (size_t)s * 32U + 0U, devid);
+            put_le64(mch + 48U + (size_t)s * 32U + 8U, off);
+        }
+        pos += 17U + m_item_len;
+
+        size_t d_item_len = 48U + (size_t)data_nstripes * 32U;
+        btrfs_put_key(sb + 811U + pos, 256ULL, 228U, 0x200000ULL);
+        uint8_t *dch = sb + 811U + pos + 17U;
+        put_le64(dch + 0, 262144ULL);
+        put_le64(dch + 16, stripe_len);
+        put_le64(dch + 24, 1ULL | data_profile);
+        put_le16(dch + 44, data_nstripes);
+        put_le16(dch + 46, data_sub_stripes ? data_sub_stripes : 1U);
+        for (uint16_t s = 0; s < data_nstripes; s++) {
+            uint64_t devid = (data_profile == (1ULL << 5)) ? 1ULL : (uint64_t)(s + 1U);
+            uint64_t off = (data_profile == (1ULL << 5) && s == 1U) ? (data_phys + 0x20000ULL) : data_phys;
+            put_le64(dch + 48U + (size_t)s * 32U + 0U, devid);
+            put_le64(dch + 48U + (size_t)s * 32U + 8U, off);
+        }
+        pos += 17U + d_item_len;
+        put_le32(sb + 160, (uint32_t)pos);
+
+        put_le32(sb + 0, test_btrfs_crc32c(sb + 32, 4096U - 32U));
+    }
+}
+
+static void btrfs_verify_pool_payload(
+    const legacyfs_device_io_t *devs,
+    size_t ndevs,
+    const uint8_t *expected,
+    size_t expected_len
+) {
+    legacyfs_t *fs = NULL;
+    assert(legacyfs_open_multi_io(devs, ndevs, LEGACYFS_KIND_UNKNOWN, &fs) == 0);
+    assert(legacyfs_get_kind(fs) == LEGACYFS_KIND_BTRFS);
+    uint64_t ino = 0;
+    assert(legacyfs_lookup_path(fs, "/payload.bin", &ino) == 0);
+    uint8_t *rbuf = (uint8_t *)malloc(expected_len);
+    assert(rbuf != NULL);
+    size_t got = 0;
+    assert(legacyfs_read(fs, ino, 0, expected_len, rbuf, &got) == 0);
+    assert(got == expected_len);
+    assert(memcmp(rbuf, expected, expected_len) == 0);
+    free(rbuf);
+    legacyfs_close(fs);
+}
+
+/* 23. Multi-device Btrfs pools: DUP failover, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5, RAID6 (healthy + degraded) */
+static void test_btrfs_multidevice_raid(void) {
+    assert(test_btrfs_crc32c((const uint8_t *)"123456789", 9U) == 0xE3069283U);
+
+    const size_t plen = 48U * 1024U;
+    uint8_t *payload = (uint8_t *)malloc(plen);
+    assert(payload != NULL);
+    for (size_t i = 0; i < plen; i++) {
+        payload[i] = (uint8_t)((i * 131U + (i >> 8) * 17U + 0x5AU) & 0xFFU);
+    }
+
+    /* 1. DUP metadata checksum failover */
+    {
+        mem_img_t disks[4];
+        btrfs_build_pool(disks, 1U, (1ULL << 5), 2U, (1ULL << 5), 2U, 1U, payload, plen);
+        disks[0].data[0x20000U + 120U] ^= 0xFFU;
+        disks[0].data[0x21000U + 120U] ^= 0xFFU;
+        legacyfs_device_io_t d0 = { mem_read_cb, &disks[0], disks[0].size };
+        btrfs_verify_pool_payload(&d0, 1U, payload, plen);
+        free(disks[0].data);
+    }
+
+    /* 2. RAID0 (4 disks, healthy + missing disk fails cleanly with -EIO) */
+    {
+        mem_img_t disks[4];
+        btrfs_build_pool(disks, 4U, (1ULL << 10), 4U, (1ULL << 3), 4U, 1U, payload, plen);
+        legacyfs_device_io_t all4[4] = {
+            { mem_read_cb, &disks[0], disks[0].size },
+            { mem_read_cb, &disks[1], disks[1].size },
+            { mem_read_cb, &disks[2], disks[2].size },
+            { mem_read_cb, &disks[3], disks[3].size }
+        };
+        btrfs_verify_pool_payload(all4, 4U, payload, plen);
+
+        legacyfs_device_io_t miss[3] = { all4[0], all4[1], all4[3] };
+        legacyfs_t *fs = NULL;
+        assert(legacyfs_open_multi_io(miss, 3U, LEGACYFS_KIND_BTRFS, &fs) == 0);
+        uint64_t ino = 0;
+        assert(legacyfs_lookup_path(fs, "/payload.bin", &ino) == 0);
+        uint8_t *tmp = (uint8_t *)malloc(plen);
+        size_t got = 0;
+        assert(legacyfs_read(fs, ino, 0, plen, tmp, &got) == -EIO);
+        free(tmp);
+        legacyfs_close(fs);
+        for (size_t i = 0; i < 4U; i++) free(disks[i].data);
+    }
+
+    /* 3. RAID1 (2 disks: healthy, degraded disk 0 or 1 missing, zeroed disk 0, corrupt metadata failover, generation select) */
+    {
+        mem_img_t disks[4];
+        btrfs_build_pool(disks, 2U, (1ULL << 4), 2U, (1ULL << 4), 2U, 1U, payload, plen);
+        legacyfs_device_io_t d2[2] = {
+            { mem_read_cb, &disks[0], disks[0].size },
+            { mem_read_cb, &disks[1], disks[1].size }
+        };
+        btrfs_verify_pool_payload(d2, 2U, payload, plen);
+        btrfs_verify_pool_payload(&d2[0], 1U, payload, plen);
+        btrfs_verify_pool_payload(&d2[1], 1U, payload, plen);
+
+        /* Corrupt metadata CRC32C on disk 0 -> fails over to disk 1 */
+        disks[0].data[0x20000U + 128U] ^= 0xAAU;
+        btrfs_verify_pool_payload(d2, 2U, payload, plen);
+
+        /* Bump generation + label on disk 1 -> must select disk 1 as primary superblock */
+        uint8_t *sb1 = disks[1].data + 65536U;
+        put_le64(sb1 + 72, 25ULL);
+        strcpy((char *)sb1 + 299, "GEN25_WIN");
+        put_le32(sb1 + 0, test_btrfs_crc32c(sb1 + 32, 4096U - 32U));
+        {
+            legacyfs_t *fs = NULL;
+            assert(legacyfs_open_multi_io(d2, 2U, LEGACYFS_KIND_UNKNOWN, &fs) == 0);
+            assert(strcmp(legacyfs_get_info(fs)->label, "GEN25_WIN") == 0);
+            legacyfs_close(fs);
+        }
+
+        /* Zeroed disk 0 passed in slot 0 -> auto-probes disk 1 and mounts cleanly */
+        mem_img_t zero = { (uint8_t *)calloc(1, disks[0].size), disks[0].size };
+        legacyfs_device_io_t with_zero[2] = {
+            { mem_read_cb, &zero, zero.size },
+            { mem_read_cb, &disks[1], disks[1].size }
+        };
+        btrfs_verify_pool_payload(with_zero, 2U, payload, plen);
+        free(zero.data);
+
+        for (size_t i = 0; i < 2U; i++) free(disks[i].data);
+    }
+
+    /* 4. RAID1C3 (3 disks, degraded 2 missing) and RAID1C4 (4 disks, degraded 3 missing) */
+    {
+        mem_img_t disks[4];
+        btrfs_build_pool(disks, 3U, (1ULL << 9), 3U, (1ULL << 9), 3U, 1U, payload, plen);
+        legacyfs_device_io_t only2 = { mem_read_cb, &disks[2], disks[2].size };
+        btrfs_verify_pool_payload(&only2, 1U, payload, plen);
+        for (size_t i = 0; i < 3U; i++) free(disks[i].data);
+
+        btrfs_build_pool(disks, 4U, (1ULL << 10), 4U, (1ULL << 10), 4U, 1U, payload, plen);
+        legacyfs_device_io_t only3 = { mem_read_cb, &disks[3], disks[3].size };
+        btrfs_verify_pool_payload(&only3, 1U, payload, plen);
+        for (size_t i = 0; i < 4U; i++) free(disks[i].data);
+    }
+
+    /* 5. RAID10 (4 disks, sub_stripes=2: healthy + degraded missing 1 from each mirror pair) */
+    {
+        mem_img_t disks[4];
+        btrfs_build_pool(disks, 4U, (1ULL << 10), 4U, (1ULL << 6), 4U, 2U, payload, plen);
+        legacyfs_device_io_t all4[4] = {
+            { mem_read_cb, &disks[0], disks[0].size },
+            { mem_read_cb, &disks[1], disks[1].size },
+            { mem_read_cb, &disks[2], disks[2].size },
+            { mem_read_cb, &disks[3], disks[3].size }
+        };
+        btrfs_verify_pool_payload(all4, 4U, payload, plen);
+        legacyfs_device_io_t deg10[2] = { all4[1], all4[2] };
+        btrfs_verify_pool_payload(deg10, 2U, payload, plen);
+        for (size_t i = 0; i < 4U; i++) free(disks[i].data);
+    }
+
+    /* 6. RAID5 (4 disks = 3 data + rotating P across 4 rows: healthy + every 1-disk failure + 2-disk failure = -EIO) */
+    {
+        mem_img_t disks[4];
+        btrfs_build_pool(disks, 4U, (1ULL << 10), 4U, (1ULL << 7), 4U, 1U, payload, plen);
+        legacyfs_device_io_t all4[4] = {
+            { mem_read_cb, &disks[0], disks[0].size },
+            { mem_read_cb, &disks[1], disks[1].size },
+            { mem_read_cb, &disks[2], disks[2].size },
+            { mem_read_cb, &disks[3], disks[3].size }
+        };
+        btrfs_verify_pool_payload(all4, 4U, payload, plen);
+        for (size_t drop = 0; drop < 4U; drop++) {
+            legacyfs_device_io_t deg[3];
+            size_t n = 0;
+            for (size_t i = 0; i < 4U; i++) {
+                if (i != drop) deg[n++] = all4[i];
+            }
+            btrfs_verify_pool_payload(deg, 3U, payload, plen);
+        }
+        legacyfs_device_io_t fail2[2] = { all4[0], all4[1] };
+        legacyfs_t *fs = NULL;
+        assert(legacyfs_open_multi_io(fail2, 2U, LEGACYFS_KIND_BTRFS, &fs) == 0);
+        uint64_t ino = 0;
+        assert(legacyfs_lookup_path(fs, "/payload.bin", &ino) == 0);
+        uint8_t *tmp = (uint8_t *)malloc(plen);
+        size_t got = 0;
+        assert(legacyfs_read(fs, ino, 0, plen, tmp, &got) == -EIO);
+        free(tmp);
+        legacyfs_close(fs);
+        for (size_t i = 0; i < 4U; i++) free(disks[i].data);
+    }
+
+    /* 7. RAID6 (4 disks = 2 data + rotating P + Q across 6 full-stripe rows:
+     *    healthy + all 4 single-disk failures + ALL 6 two-disk failures (P-only, Q-only, P+Q 2-data GF(2^8)) + 3-missing -EIO) */
+    {
+        mem_img_t disks[4];
+        btrfs_build_pool(disks, 4U, (1ULL << 10), 4U, (1ULL << 8), 4U, 1U, payload, plen);
+        legacyfs_device_io_t all4[4] = {
+            { mem_read_cb, &disks[0], disks[0].size },
+            { mem_read_cb, &disks[1], disks[1].size },
+            { mem_read_cb, &disks[2], disks[2].size },
+            { mem_read_cb, &disks[3], disks[3].size }
+        };
+        btrfs_verify_pool_payload(all4, 4U, payload, plen);
+
+        for (size_t drop = 0; drop < 4U; drop++) {
+            legacyfs_device_io_t deg[3];
+            size_t n = 0;
+            for (size_t i = 0; i < 4U; i++) {
+                if (i != drop) deg[n++] = all4[i];
+            }
+            btrfs_verify_pool_payload(deg, 3U, payload, plen);
+        }
+
+        for (size_t d1 = 0; d1 < 4U; d1++) {
+            for (size_t d2 = d1 + 1U; d2 < 4U; d2++) {
+                legacyfs_device_io_t deg[2];
+                size_t n = 0;
+                for (size_t i = 0; i < 4U; i++) {
+                    if (i != d1 && i != d2) deg[n++] = all4[i];
+                }
+                btrfs_verify_pool_payload(deg, 2U, payload, plen);
+            }
+        }
+
+        legacyfs_t *fs = NULL;
+        assert(legacyfs_open_multi_io(&all4[0], 1U, LEGACYFS_KIND_BTRFS, &fs) == 0);
+        uint64_t ino = 0;
+        assert(legacyfs_lookup_path(fs, "/payload.bin", &ino) == 0);
+        uint8_t *tmp = (uint8_t *)malloc(plen);
+        size_t got = 0;
+        assert(legacyfs_read(fs, ino, 0, plen, tmp, &got) == -EIO);
+        free(tmp);
+        legacyfs_close(fs);
+        for (size_t i = 0; i < 4U; i++) free(disks[i].data);
+    }
+
+    free(payload);
 }
 
 int main(void) {
@@ -3877,8 +4341,10 @@ int main(void) {
     test_bcachefs_multibset_merge();
     printf("[legacyfs] Testing OpenZFS v0.6.1 fixes (112B embedded BP, blk_birth, gang DVA1/2 + cksum, indirect holes)...\n");
     test_zfs_v061_fixes();
-    printf("[legacyfs] Testing Btrfs v0.6.1 fixes (Zstd comp=3, extent seek, RAID0 -ENOTSUP, error propagation)...\n");
+    printf("[legacyfs] Testing Btrfs v0.6.1 fixes (Zstd comp=3, extent seek, RAID0 missing stripe, error propagation)...\n");
     test_btrfs_v061_fixes();
+    printf("[legacyfs] Testing Btrfs multi-device pools (DUP, RAID0, RAID1/1C3/1C4, RAID10, RAID5, RAID6 degraded P+Q)...\n");
+    test_btrfs_multidevice_raid();
     printf("[legacyfs] Testing all remaining filesystem and container probes...\n");
     test_tier2_probes_and_fuzz_bounds();
     printf("[legacyfs] All 40 filesystem and container tests passed.\n");

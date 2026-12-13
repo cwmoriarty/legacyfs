@@ -4,13 +4,20 @@
 
 /*
  * Read-only Btrfs driver for legacyfs.
- * Parses sys_chunk_array + CHUNK_TREE logical-to-physical mappings,
- * ROOT_TREE -> FS_TREE lookup, multi-level B-trees, INODE_ITEM, DIR_INDEX / DIR_ITEM,
- * inline + regular extents, symlinks, and transparent zlib decompression.
+ * Supports single-device and multi-device pools, all chunk profiles
+ * (SINGLE, DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5, RAID6)
+ * with degraded RAID5/RAID6 reconstruction (P XOR + Q GF(2^8) Reed-Solomon),
+ * CRC32C / xxHash64 metadata verification and mirror failover,
+ * sys_chunk_array + CHUNK_TREE logical-to-physical mappings,
+ * ROOT_TREE -> FS_TREE lookup, backup root recovery, multi-level B-trees,
+ * INODE_ITEM, DIR_INDEX / DIR_ITEM, inline + regular extents, symlinks,
+ * and transparent zlib / Zstd decompression.
  */
 
 #define BTRFS_SUPER_OFFSET          65536ULL
+#define BTRFS_SUPER_BACKUP1_OFFSET  67108864ULL
 #define BTRFS_HEADER_SIZE           101U
+#define BTRFS_DEFAULT_STRIPE_LEN    65536ULL
 
 #define BTRFS_INODE_ITEM_KEY        1U
 #define BTRFS_DIR_ITEM_KEY          84U
@@ -24,6 +31,13 @@
 #define BTRFS_BACKUP_SCAN_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
 #define BTRFS_BACKUP_MAX_CANDIDATES 256U
 #define BTRFS_NODE_CACHE_SLOTS      64U
+#define BTRFS_MAX_DEVICES           256U
+#define BTRFS_MAX_STRIPES           256U
+
+#define BTRFS_CSUM_TYPE_CRC32C      0U
+#define BTRFS_CSUM_TYPE_XXHASH64    1U
+
+#define BTRFS_INCOMPAT_METADATA_UUID (1ULL << 10)
 
 #define BTRFS_COMPRESS_NONE         0U
 #define BTRFS_COMPRESS_ZLIB         1U
@@ -40,12 +54,201 @@
 #define BTRFS_BG_RAID1C4            (1ULL << 10)
 #define BTRFS_BG_PROFILE_MASK       0x7F8ULL
 
+/* Castagnoli CRC32C table (poly 0x82F63B78 reflected, iSCSI / Btrfs default) */
+static const uint32_t k_btrfs_crc32c_tbl[256] = {
+    0x00000000U, 0xf26b8303U, 0xe13b70f7U, 0x1350f3f4U, 0xc79a971fU, 0x35f1141cU, 0x26a1e7e8U, 0xd4ca64ebU,
+    0x8ad958cfU, 0x78b2dbccU, 0x6be22838U, 0x9989ab3bU, 0x4d43cfd0U, 0xbf284cd3U, 0xac78bf27U, 0x5e133c24U,
+    0x105ec76fU, 0xe235446cU, 0xf165b798U, 0x030e349bU, 0xd7c45070U, 0x25afd373U, 0x36ff2087U, 0xc494a384U,
+    0x9a879fa0U, 0x68ec1ca3U, 0x7bbcef57U, 0x89d76c54U, 0x5d1d08bfU, 0xaf768bbcU, 0xbc267848U, 0x4e4dfb4bU,
+    0x20bd8edeU, 0xd2d60dddU, 0xc186fe29U, 0x33ed7d2aU, 0xe72719c1U, 0x154c9ac2U, 0x061c6936U, 0xf477ea35U,
+    0xaa64d611U, 0x580f5512U, 0x4b5fa6e6U, 0xb93425e5U, 0x6dfe410eU, 0x9f95c20dU, 0x8cc531f9U, 0x7eaeb2faU,
+    0x30e349b1U, 0xc288cab2U, 0xd1d83946U, 0x23b3ba45U, 0xf779deaeU, 0x05125dadU, 0x1642ae59U, 0xe4292d5aU,
+    0xba3a117eU, 0x4851927dU, 0x5b016189U, 0xa96ae28aU, 0x7da08661U, 0x8fcb0562U, 0x9c9bf696U, 0x6ef07595U,
+    0x417b1dbcU, 0xb3109ebfU, 0xa0406d4bU, 0x522bee48U, 0x86e18aa3U, 0x748a09a0U, 0x67dafa54U, 0x95b17957U,
+    0xcba24573U, 0x39c9c670U, 0x2a993584U, 0xd8f2b687U, 0x0c38d26cU, 0xfe53516fU, 0xed03a29bU, 0x1f682198U,
+    0x5125dad3U, 0xa34e59d0U, 0xb01eaa24U, 0x42752927U, 0x96bf4dccU, 0x64d4cecfU, 0x77843d3bU, 0x85efbe38U,
+    0xdbfc821cU, 0x2997011fU, 0x3ac7f2ebU, 0xc8ac71e8U, 0x1c661503U, 0xee0d9600U, 0xfd5d65f4U, 0x0f36e6f7U,
+    0x61c69362U, 0x93ad1061U, 0x80fde395U, 0x72966096U, 0xa65c047dU, 0x5437877eU, 0x4767748aU, 0xb50cf789U,
+    0xeb1fcbadU, 0x197448aeU, 0x0a24bb5aU, 0xf84f3859U, 0x2c855cb2U, 0xdeeedfb1U, 0xcdbe2c45U, 0x3fd5af46U,
+    0x7198540dU, 0x83f3d70eU, 0x90a324faU, 0x62c8a7f9U, 0xb602c312U, 0x44694011U, 0x5739b3e5U, 0xa55230e6U,
+    0xfb410cc2U, 0x092a8fc1U, 0x1a7a7c35U, 0xe811ff36U, 0x3cdb9bddU, 0xceb018deU, 0xdde0eb2aU, 0x2f8b6829U,
+    0x82f63b78U, 0x709db87bU, 0x63cd4b8fU, 0x91a6c88cU, 0x456cac67U, 0xb7072f64U, 0xa457dc90U, 0x563c5f93U,
+    0x082f63b7U, 0xfa44e0b4U, 0xe9141340U, 0x1b7f9043U, 0xcfb5f4a8U, 0x3dde77abU, 0x2e8e845fU, 0xdce5075cU,
+    0x92a8fc17U, 0x60c37f14U, 0x73938ce0U, 0x81f80fe3U, 0x55326b08U, 0xa759e80bU, 0xb4091bffU, 0x466298fcU,
+    0x1871a4d8U, 0xea1a27dbU, 0xf94ad42fU, 0x0b21572cU, 0xdfeb33c7U, 0x2d80b0c4U, 0x3ed04330U, 0xccbbc033U,
+    0xa24bb5a6U, 0x502036a5U, 0x4370c551U, 0xb11b4652U, 0x65d122b9U, 0x97baa1baU, 0x84ea524eU, 0x7681d14dU,
+    0x2892ed69U, 0xdaf96e6aU, 0xc9a99d9eU, 0x3bc21e9dU, 0xef087a76U, 0x1d63f975U, 0x0e330a81U, 0xfc588982U,
+    0xb21572c9U, 0x407ef1caU, 0x532e023eU, 0xa145813dU, 0x758fe5d6U, 0x87e466d5U, 0x94b49521U, 0x66df1622U,
+    0x38cc2a06U, 0xcaa7a905U, 0xd9f75af1U, 0x2b9cd9f2U, 0xff56bd19U, 0x0d3d3e1aU, 0x1e6dcdeeU, 0xec064eedU,
+    0xc38d26c4U, 0x31e6a5c7U, 0x22b65633U, 0xd0ddd530U, 0x0417b1dbU, 0xf67c32d8U, 0xe52cc12cU, 0x1747422fU,
+    0x49547e0bU, 0xbb3ffd08U, 0xa86f0efcU, 0x5a048dffU, 0x8ecee914U, 0x7ca56a17U, 0x6ff599e3U, 0x9d9e1ae0U,
+    0xd3d3e1abU, 0x21b862a8U, 0x32e8915cU, 0xc083125fU, 0x144976b4U, 0xe622f5b7U, 0xf5720643U, 0x07198540U,
+    0x590ab964U, 0xab613a67U, 0xb831c993U, 0x4a5a4a90U, 0x9e902e7bU, 0x6cfbad78U, 0x7fab5e8cU, 0x8dc0dd8fU,
+    0xe330a81aU, 0x115b2b19U, 0x020bd8edU, 0xf0605beeU, 0x24aa3f05U, 0xd6c1bc06U, 0xc5914ff2U, 0x37faccf1U,
+    0x69e9f0d5U, 0x9b8273d6U, 0x88d28022U, 0x7ab90321U, 0xae7367caU, 0x5c18e4c9U, 0x4f48173dU, 0xbd23943eU,
+    0xf36e6f75U, 0x0105ec76U, 0x12551f82U, 0xe03e9c81U, 0x34f4f86aU, 0xc69f7b69U, 0xd5cf889dU, 0x27a40b9eU,
+    0x79b737baU, 0x8bdcb4b9U, 0x988c474dU, 0x6ae7c44eU, 0xbe2da0a5U, 0x4c4623a6U, 0x5f16d052U, 0xad7d5351U
+};
+
+static uint32_t btrfs_crc32c(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        crc = k_btrfs_crc32c_tbl[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+static inline uint64_t btrfs_rotl64(uint64_t x, unsigned r) {
+    return (x << r) | (x >> (64U - r));
+}
+
+static uint64_t btrfs_xxhash64(const uint8_t *data, size_t len) {
+    const uint64_t P1 = 0x9E3779B185EBCA87ULL;
+    const uint64_t P2 = 0xC2B2AE3D27D4EB4FULL;
+    const uint64_t P3 = 0x165667B19E3779F9ULL;
+    const uint64_t P4 = 0x85EBCA77C2B2AE63ULL;
+    const uint64_t P5 = 0x27D4EB2F165667C5ULL;
+
+    size_t pos = 0;
+    uint64_t h;
+    if (len >= 32U) {
+        uint64_t v1 = P1 + P2;
+        uint64_t v2 = P2;
+        uint64_t v3 = 0ULL;
+        uint64_t v4 = 0ULL - P1;
+        while (pos + 32U <= len) {
+            v1 = btrfs_rotl64(v1 + lfs_le64(data + pos + 0U) * P2, 31U) * P1;
+            v2 = btrfs_rotl64(v2 + lfs_le64(data + pos + 8U) * P2, 31U) * P1;
+            v3 = btrfs_rotl64(v3 + lfs_le64(data + pos + 16U) * P2, 31U) * P1;
+            v4 = btrfs_rotl64(v4 + lfs_le64(data + pos + 24U) * P2, 31U) * P1;
+            pos += 32U;
+        }
+        h = btrfs_rotl64(v1, 1U) + btrfs_rotl64(v2, 7U) + btrfs_rotl64(v3, 12U) + btrfs_rotl64(v4, 18U);
+        v1 = btrfs_rotl64(v1 * P2, 31U) * P1; h = (h ^ v1) * P1 + P4;
+        v2 = btrfs_rotl64(v2 * P2, 31U) * P1; h = (h ^ v2) * P1 + P4;
+        v3 = btrfs_rotl64(v3 * P2, 31U) * P1; h = (h ^ v3) * P1 + P4;
+        v4 = btrfs_rotl64(v4 * P2, 31U) * P1; h = (h ^ v4) * P1 + P4;
+    } else {
+        h = P5;
+    }
+
+    h += (uint64_t)len;
+    while (pos + 8U <= len) {
+        uint64_t k1 = btrfs_rotl64(lfs_le64(data + pos) * P2, 31U) * P1;
+        h = btrfs_rotl64(h ^ k1, 27U) * P1 + P4;
+        pos += 8U;
+    }
+    if (pos + 4U <= len) {
+        h = btrfs_rotl64(h ^ ((uint64_t)lfs_le32(data + pos) * P1), 23U) * P2 + P3;
+        pos += 4U;
+    }
+    while (pos < len) {
+        h = btrfs_rotl64(h ^ ((uint64_t)data[pos] * P5), 11U) * P1;
+        pos++;
+    }
+    h ^= h >> 33;
+    h *= P2;
+    h ^= h >> 29;
+    h *= P3;
+    h ^= h >> 32;
+    return h;
+}
+
+/* GF(2^8) tables for Linux RAID6 (poly x^8 + x^4 + x^3 + x^2 + 1 = 0x11d, generator 0x02) */
+static const uint8_t k_btrfs_gf_exp[510] = {
+    0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U, 0x80U, 0x1dU, 0x3aU, 0x74U, 0xe8U, 0xcdU, 0x87U, 0x13U, 0x26U,
+    0x4cU, 0x98U, 0x2dU, 0x5aU, 0xb4U, 0x75U, 0xeaU, 0xc9U, 0x8fU, 0x03U, 0x06U, 0x0cU, 0x18U, 0x30U, 0x60U, 0xc0U,
+    0x9dU, 0x27U, 0x4eU, 0x9cU, 0x25U, 0x4aU, 0x94U, 0x35U, 0x6aU, 0xd4U, 0xb5U, 0x77U, 0xeeU, 0xc1U, 0x9fU, 0x23U,
+    0x46U, 0x8cU, 0x05U, 0x0aU, 0x14U, 0x28U, 0x50U, 0xa0U, 0x5dU, 0xbaU, 0x69U, 0xd2U, 0xb9U, 0x6fU, 0xdeU, 0xa1U,
+    0x5fU, 0xbeU, 0x61U, 0xc2U, 0x99U, 0x2fU, 0x5eU, 0xbcU, 0x65U, 0xcaU, 0x89U, 0x0fU, 0x1eU, 0x3cU, 0x78U, 0xf0U,
+    0xfdU, 0xe7U, 0xd3U, 0xbbU, 0x6bU, 0xd6U, 0xb1U, 0x7fU, 0xfeU, 0xe1U, 0xdfU, 0xa3U, 0x5bU, 0xb6U, 0x71U, 0xe2U,
+    0xd9U, 0xafU, 0x43U, 0x86U, 0x11U, 0x22U, 0x44U, 0x88U, 0x0dU, 0x1aU, 0x34U, 0x68U, 0xd0U, 0xbdU, 0x67U, 0xceU,
+    0x81U, 0x1fU, 0x3eU, 0x7cU, 0xf8U, 0xedU, 0xc7U, 0x93U, 0x3bU, 0x76U, 0xecU, 0xc5U, 0x97U, 0x33U, 0x66U, 0xccU,
+    0x85U, 0x17U, 0x2eU, 0x5cU, 0xb8U, 0x6dU, 0xdaU, 0xa9U, 0x4fU, 0x9eU, 0x21U, 0x42U, 0x84U, 0x15U, 0x2aU, 0x54U,
+    0xa8U, 0x4dU, 0x9aU, 0x29U, 0x52U, 0xa4U, 0x55U, 0xaaU, 0x49U, 0x92U, 0x39U, 0x72U, 0xe4U, 0xd5U, 0xb7U, 0x73U,
+    0xe6U, 0xd1U, 0xbfU, 0x63U, 0xc6U, 0x91U, 0x3fU, 0x7eU, 0xfcU, 0xe5U, 0xd7U, 0xb3U, 0x7bU, 0xf6U, 0xf1U, 0xffU,
+    0xe3U, 0xdbU, 0xabU, 0x4bU, 0x96U, 0x31U, 0x62U, 0xc4U, 0x95U, 0x37U, 0x6eU, 0xdcU, 0xa5U, 0x57U, 0xaeU, 0x41U,
+    0x82U, 0x19U, 0x32U, 0x64U, 0xc8U, 0x8dU, 0x07U, 0x0eU, 0x1cU, 0x38U, 0x70U, 0xe0U, 0xddU, 0xa7U, 0x53U, 0xa6U,
+    0x51U, 0xa2U, 0x59U, 0xb2U, 0x79U, 0xf2U, 0xf9U, 0xefU, 0xc3U, 0x9bU, 0x2bU, 0x56U, 0xacU, 0x45U, 0x8aU, 0x09U,
+    0x12U, 0x24U, 0x48U, 0x90U, 0x3dU, 0x7aU, 0xf4U, 0xf5U, 0xf7U, 0xf3U, 0xfbU, 0xebU, 0xcbU, 0x8bU, 0x0bU, 0x16U,
+    0x2cU, 0x58U, 0xb0U, 0x7dU, 0xfaU, 0xe9U, 0xcfU, 0x83U, 0x1bU, 0x36U, 0x6cU, 0xd8U, 0xadU, 0x47U, 0x8eU,
+    0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U, 0x80U, 0x1dU, 0x3aU, 0x74U, 0xe8U, 0xcdU, 0x87U, 0x13U, 0x26U,
+    0x4cU, 0x98U, 0x2dU, 0x5aU, 0xb4U, 0x75U, 0xeaU, 0xc9U, 0x8fU, 0x03U, 0x06U, 0x0cU, 0x18U, 0x30U, 0x60U, 0xc0U,
+    0x9dU, 0x27U, 0x4eU, 0x9cU, 0x25U, 0x4aU, 0x94U, 0x35U, 0x6aU, 0xd4U, 0xb5U, 0x77U, 0xeeU, 0xc1U, 0x9fU, 0x23U,
+    0x46U, 0x8cU, 0x05U, 0x0aU, 0x14U, 0x28U, 0x50U, 0xa0U, 0x5dU, 0xbaU, 0x69U, 0xd2U, 0xb9U, 0x6fU, 0xdeU, 0xa1U,
+    0x5fU, 0xbeU, 0x61U, 0xc2U, 0x99U, 0x2fU, 0x5eU, 0xbcU, 0x65U, 0xcaU, 0x89U, 0x0fU, 0x1eU, 0x3cU, 0x78U, 0xf0U,
+    0xfdU, 0xe7U, 0xd3U, 0xbbU, 0x6bU, 0xd6U, 0xb1U, 0x7fU, 0xfeU, 0xe1U, 0xdfU, 0xa3U, 0x5bU, 0xb6U, 0x71U, 0xe2U,
+    0xd9U, 0xafU, 0x43U, 0x86U, 0x11U, 0x22U, 0x44U, 0x88U, 0x0dU, 0x1aU, 0x34U, 0x68U, 0xd0U, 0xbdU, 0x67U, 0xceU,
+    0x81U, 0x1fU, 0x3eU, 0x7cU, 0xf8U, 0xedU, 0xc7U, 0x93U, 0x3bU, 0x76U, 0xecU, 0xc5U, 0x97U, 0x33U, 0x66U, 0xccU,
+    0x85U, 0x17U, 0x2eU, 0x5cU, 0xb8U, 0x6dU, 0xdaU, 0xa9U, 0x4fU, 0x9eU, 0x21U, 0x42U, 0x84U, 0x15U, 0x2aU, 0x54U,
+    0xa8U, 0x4dU, 0x9aU, 0x29U, 0x52U, 0xa4U, 0x55U, 0xaaU, 0x49U, 0x92U, 0x39U, 0x72U, 0xe4U, 0xd5U, 0xb7U, 0x73U,
+    0xe6U, 0xd1U, 0xbfU, 0x63U, 0xc6U, 0x91U, 0x3fU, 0x7eU, 0xfcU, 0xe5U, 0xd7U, 0xb3U, 0x7bU, 0xf6U, 0xf1U, 0xffU,
+    0xe3U, 0xdbU, 0xabU, 0x4bU, 0x96U, 0x31U, 0x62U, 0xc4U, 0x95U, 0x37U, 0x6eU, 0xdcU, 0xa5U, 0x57U, 0xaeU, 0x41U,
+    0x82U, 0x19U, 0x32U, 0x64U, 0xc8U, 0x8dU, 0x07U, 0x0eU, 0x1cU, 0x38U, 0x70U, 0xe0U, 0xddU, 0xa7U, 0x53U, 0xa6U,
+    0x51U, 0xa2U, 0x59U, 0xb2U, 0x79U, 0xf2U, 0xf9U, 0xefU, 0xc3U, 0x9bU, 0x2bU, 0x56U, 0xacU, 0x45U, 0x8aU, 0x09U,
+    0x12U, 0x24U, 0x48U, 0x90U, 0x3dU, 0x7aU, 0xf4U, 0xf5U, 0xf7U, 0xf3U, 0xfbU, 0xebU, 0xcbU, 0x8bU, 0x0bU, 0x16U,
+    0x2cU, 0x58U, 0xb0U, 0x7dU, 0xfaU, 0xe9U, 0xcfU, 0x83U, 0x1bU, 0x36U, 0x6cU, 0xd8U, 0xadU, 0x47U, 0x8eU
+};
+
+static const uint8_t k_btrfs_gf_log[256] = {
+    0x00U, 0x00U, 0x01U, 0x19U, 0x02U, 0x32U, 0x1aU, 0xc6U, 0x03U, 0xdfU, 0x33U, 0xeeU, 0x1bU, 0x68U, 0xc7U, 0x4bU,
+    0x04U, 0x64U, 0xe0U, 0x0eU, 0x34U, 0x8dU, 0xefU, 0x81U, 0x1cU, 0xc1U, 0x69U, 0xf8U, 0xc8U, 0x08U, 0x4cU, 0x71U,
+    0x05U, 0x8aU, 0x65U, 0x2fU, 0xe1U, 0x24U, 0x0fU, 0x21U, 0x35U, 0x93U, 0x8eU, 0xdaU, 0xf0U, 0x12U, 0x82U, 0x45U,
+    0x1dU, 0xb5U, 0xc2U, 0x7dU, 0x6aU, 0x27U, 0xf9U, 0xb9U, 0xc9U, 0x9aU, 0x09U, 0x78U, 0x4dU, 0xe4U, 0x72U, 0xa6U,
+    0x06U, 0xbfU, 0x8bU, 0x62U, 0x66U, 0xddU, 0x30U, 0xfdU, 0xe2U, 0x98U, 0x25U, 0xb3U, 0x10U, 0x91U, 0x22U, 0x88U,
+    0x36U, 0xd0U, 0x94U, 0xceU, 0x8fU, 0x96U, 0xdbU, 0xbdU, 0xf1U, 0xd2U, 0x13U, 0x5cU, 0x83U, 0x38U, 0x46U, 0x40U,
+    0x1eU, 0x42U, 0xb6U, 0xa3U, 0xc3U, 0x48U, 0x7eU, 0x6eU, 0x6bU, 0x3aU, 0x28U, 0x54U, 0xfaU, 0x85U, 0xbaU, 0x3dU,
+    0xcaU, 0x5eU, 0x9bU, 0x9fU, 0x0aU, 0x15U, 0x79U, 0x2bU, 0x4eU, 0xd4U, 0xe5U, 0xacU, 0x73U, 0xf3U, 0xa7U, 0x57U,
+    0x07U, 0x70U, 0xc0U, 0xf7U, 0x8cU, 0x80U, 0x63U, 0x0dU, 0x67U, 0x4aU, 0xdeU, 0xedU, 0x31U, 0xc5U, 0xfeU, 0x18U,
+    0xe3U, 0xa5U, 0x99U, 0x77U, 0x26U, 0xb8U, 0xb4U, 0x7cU, 0x11U, 0x44U, 0x92U, 0xd9U, 0x23U, 0x20U, 0x89U, 0x2eU,
+    0x37U, 0x3fU, 0xd1U, 0x5bU, 0x95U, 0xbcU, 0xcfU, 0xcdU, 0x90U, 0x87U, 0x97U, 0xb2U, 0xdcU, 0xfcU, 0xbeU, 0x61U,
+    0xf2U, 0x56U, 0xd3U, 0xabU, 0x14U, 0x2aU, 0x5dU, 0x9eU, 0x84U, 0x3cU, 0x39U, 0x53U, 0x47U, 0x6dU, 0x41U, 0xa2U,
+    0x1fU, 0x2dU, 0x43U, 0xd8U, 0xb7U, 0x7bU, 0xa4U, 0x76U, 0xc4U, 0x17U, 0x49U, 0xecU, 0x7fU, 0x0cU, 0x6fU, 0xf6U,
+    0x6cU, 0xa1U, 0x3bU, 0x52U, 0x29U, 0x9dU, 0x55U, 0xaaU, 0xfbU, 0x60U, 0x86U, 0xb1U, 0xbbU, 0xccU, 0x3eU, 0x5aU,
+    0xcbU, 0x59U, 0x5fU, 0xb0U, 0x9cU, 0xa9U, 0xa0U, 0x51U, 0x0bU, 0xf5U, 0x16U, 0xebU, 0x7aU, 0x75U, 0x2cU, 0xd7U,
+    0x4fU, 0xaeU, 0xd5U, 0xe9U, 0xe6U, 0xe7U, 0xadU, 0xe8U, 0x74U, 0xd6U, 0xf4U, 0xeaU, 0xa8U, 0x50U, 0x58U, 0xafU
+};
+
+static inline uint8_t btrfs_gf_mul2(uint8_t x) {
+    return (uint8_t)((x << 1) ^ ((x & 0x80U) ? 0x1dU : 0U));
+}
+
+static inline uint8_t btrfs_gf_mul(uint8_t a, uint8_t b) {
+    if (a == 0U || b == 0U) return 0U;
+    return k_btrfs_gf_exp[(unsigned)k_btrfs_gf_log[a] + (unsigned)k_btrfs_gf_log[b]];
+}
+
+static inline uint8_t btrfs_gf_inv(uint8_t a) {
+    if (a == 0U) return 0U;
+    return k_btrfs_gf_exp[255U - (unsigned)k_btrfs_gf_log[a]];
+}
+
+static inline uint8_t btrfs_gf_pow2(int exp) {
+    int m = exp % 255;
+    if (m < 0) m += 255;
+    return k_btrfs_gf_exp[m];
+}
+
+typedef struct {
+    uint64_t devid;
+    uint64_t offset;
+} btrfs_stripe_t;
+
 typedef struct {
     uint64_t logical;
     uint64_t length;
-    uint64_t physical;
-    int unsupported;
+    uint64_t stripe_len;
+    uint64_t type;
+    uint16_t num_stripes;
+    uint16_t sub_stripes;
+    btrfs_stripe_t *stripes;
 } btrfs_chunk_map_t;
+
+typedef struct {
+    uint64_t devid;
+    size_t dev_idx;
+    uint64_t generation;
+} btrfs_dev_entry_t;
 
 typedef struct {
     int valid;
@@ -58,12 +261,19 @@ typedef struct {
 typedef struct {
     uint32_t sectorsize;
     uint32_t nodesize;
+    uint16_t csum_type;
+    int verify_csum;
+    uint8_t fsid[16];
+    uint8_t metadata_uuid[16];
     uint64_t total_bytes;
     uint64_t bytes_used;
     uint64_t tree_root_logical;
     uint64_t fs_root_logical;
     uint64_t root_dir_oid;
-    uint64_t sb_devid;
+    size_t primary_dev_idx;
+    int single_dev_fallback;
+    btrfs_dev_entry_t devs[BTRFS_MAX_DEVICES];
+    size_t dev_count;
     btrfs_chunk_map_t *chunks;
     size_t chunk_count;
     size_t chunk_cap;
@@ -90,8 +300,38 @@ static void btrfs_parse_key(const uint8_t p[17], btrfs_key_t *out) {
     out->offset = lfs_le64(p + 9);
 }
 
-static int btrfs_add_chunk_ex(btrfs_priv_t *p, uint64_t logical, uint64_t length, uint64_t physical, int unsupported) {
-    if (length == 0 || p->chunk_count >= 16384U) return 0;
+static int btrfs_find_dev_idx(const btrfs_priv_t *p, uint64_t devid) {
+    for (size_t i = 0; i < p->dev_count; i++) {
+        if (p->devs[i].devid == devid) {
+            return (int)p->devs[i].dev_idx;
+        }
+    }
+    if (p->single_dev_fallback) {
+        return (int)p->primary_dev_idx;
+    }
+    return -1;
+}
+
+static void btrfs_chunks_free_from(btrfs_priv_t *p, size_t start_idx) {
+    for (size_t i = start_idx; i < p->chunk_count; i++) {
+        free(p->chunks[i].stripes);
+        p->chunks[i].stripes = NULL;
+    }
+    p->chunk_count = start_idx;
+}
+
+static int btrfs_add_chunk(
+    btrfs_priv_t *p,
+    uint64_t logical,
+    uint64_t length,
+    uint64_t stripe_len,
+    uint64_t type,
+    uint16_t num_stripes,
+    uint16_t sub_stripes,
+    const btrfs_stripe_t *stripes
+) {
+    if (length == 0 || num_stripes == 0 || num_stripes > BTRFS_MAX_STRIPES || !stripes) return 0;
+    if (p->chunk_count >= 16384U) return 0;
     for (size_t i = 0; i < p->chunk_count; i++) {
         if (p->chunks[i].logical == logical) return 0;
     }
@@ -102,92 +342,445 @@ static int btrfs_add_chunk_ex(btrfs_priv_t *p, uint64_t logical, uint64_t length
         p->chunks = nc;
         p->chunk_cap = ncap;
     }
-    p->chunks[p->chunk_count].logical = logical;
-    p->chunks[p->chunk_count].length = length;
-    p->chunks[p->chunk_count].physical = physical;
-    p->chunks[p->chunk_count].unsupported = unsupported;
-    p->chunk_count++;
+    btrfs_stripe_t *scopy = (btrfs_stripe_t *)malloc((size_t)num_stripes * sizeof(btrfs_stripe_t));
+    if (!scopy) return -ENOMEM;
+    memcpy(scopy, stripes, (size_t)num_stripes * sizeof(btrfs_stripe_t));
+
+    if (stripe_len == 0) stripe_len = BTRFS_DEFAULT_STRIPE_LEN;
+    btrfs_chunk_map_t *c = &p->chunks[p->chunk_count++];
+    c->logical = logical;
+    c->length = length;
+    c->stripe_len = stripe_len;
+    c->type = type;
+    c->num_stripes = num_stripes;
+    c->sub_stripes = sub_stripes;
+    c->stripes = scopy;
     return 0;
 }
 
 static int btrfs_parse_and_add_chunk(btrfs_priv_t *p, uint64_t logical, const uint8_t *ch, size_t ch_len) {
     if (ch_len < 48U) return 0;
     uint64_t length = lfs_le64(ch + 0U);
+    uint64_t stripe_len = lfs_le64(ch + 16U);
     uint64_t type = lfs_le64(ch + 24U);
     uint16_t num_stripes = lfs_le16(ch + 44U);
-    if (length == 0 || num_stripes == 0) return 0;
+    uint16_t sub_stripes = lfs_le16(ch + 46U);
+    if (length == 0 || num_stripes == 0 || num_stripes > BTRFS_MAX_STRIPES) return 0;
     if (48U + (size_t)num_stripes * 32U > ch_len) return 0;
+    if (stripe_len == 0) stripe_len = BTRFS_DEFAULT_STRIPE_LEN;
+    if (stripe_len < 512ULL || stripe_len > (16ULL << 20)) return 0;
 
-    uint64_t profile = type & BTRFS_BG_PROFILE_MASK;
-    int is_mirrored_or_linear =
-        (profile == 0ULL ||
-         profile == BTRFS_BG_DUP ||
-         profile == BTRFS_BG_RAID1 ||
-         profile == BTRFS_BG_RAID1C3 ||
-         profile == BTRFS_BG_RAID1C4 ||
-         num_stripes == 1U);
-
-    if (!is_mirrored_or_linear) {
-        /* Multi-device striped/parity chunk (RAID0/RAID10/RAID5/RAID6): mark unsupported
-         * so reads fail cleanly with -ENOTSUP instead of reading corrupt data from stripe 0. */
-        return btrfs_add_chunk_ex(p, logical, length, 0ULL, 1);
-    }
-
-    int found = 0;
-    uint64_t phys = 0;
+    btrfs_stripe_t stripes[BTRFS_MAX_STRIPES];
     for (uint16_t s = 0; s < num_stripes; s++) {
         const uint8_t *st = ch + 48U + (size_t)s * 32U;
-        uint64_t devid = lfs_le64(st + 0U);
-        uint64_t offset = lfs_le64(st + 8U);
-        if (p->sb_devid == 0ULL || devid == p->sb_devid) {
-            phys = offset;
-            found = 1;
-            break;
-        }
+        stripes[s].devid = lfs_le64(st + 0U);
+        stripes[s].offset = lfs_le64(st + 8U);
     }
-    if (!found) {
-        return btrfs_add_chunk_ex(p, logical, length, 0ULL, 1);
-    }
-    return btrfs_add_chunk_ex(p, logical, length, phys, 0);
+    return btrfs_add_chunk(p, logical, length, stripe_len, type, num_stripes, sub_stripes, stripes);
 }
 
-static int btrfs_map_logical(const btrfs_priv_t *p, uint64_t logical, uint64_t *out_phys, uint64_t *out_avail) {
+static const btrfs_chunk_map_t *btrfs_find_chunk(const btrfs_priv_t *p, uint64_t logical) {
     for (size_t i = 0; i < p->chunk_count; i++) {
         uint64_t start = p->chunks[i].logical;
         uint64_t len = p->chunks[i].length;
         if (len > 0 && logical >= start && logical - start < len) {
-            if (p->chunks[i].unsupported) return -ENOTSUP;
-            uint64_t delta = logical - start;
-            if (delta > UINT64_MAX - p->chunks[i].physical) return -EOVERFLOW;
-            *out_phys = p->chunks[i].physical + delta;
-            if (out_avail) *out_avail = len - delta;
-            return 0;
+            return &p->chunks[i];
         }
     }
-    /* Single-device fallback when logical == physical */
-    if (p->chunk_count == 0) {
-        *out_phys = logical;
-        if (out_avail) *out_avail = UINT64_MAX;
-        return 0;
-    }
-    return -EIO;
+    return NULL;
 }
 
-static int btrfs_read_logical(const legacyfs_t *fs, uint64_t logical, size_t len, void *buf) {
+static int btrfs_check_block_csum(uint16_t csum_type, const uint8_t *blk, size_t blk_len, int require_match) {
+    if (blk_len <= 32U) return 0;
+    if (csum_type == BTRFS_CSUM_TYPE_CRC32C) {
+        uint32_t stored = lfs_le32(blk);
+        if (stored == 0U && !require_match) return 1;
+        return btrfs_crc32c(blk + 32U, blk_len - 32U) == stored;
+    }
+    if (csum_type == BTRFS_CSUM_TYPE_XXHASH64) {
+        uint64_t stored = lfs_le64(blk);
+        if (stored == 0ULL && !require_match) return 1;
+        return btrfs_xxhash64(blk + 32U, blk_len - 32U) == stored;
+    }
+    return 1;
+}
+
+/* Validate B-tree node header, checksum (when enabled or non-zero), and item bounds. */
+static int btrfs_verify_node(const btrfs_priv_t *p, const uint8_t *node, uint64_t expected_logical) {
+    if (!node || p->nodesize < BTRFS_HEADER_SIZE) return 0;
+    if (!btrfs_check_block_csum(p->csum_type, node, p->nodesize, p->verify_csum)) {
+        return 0;
+    }
+    uint64_t hdr_bytenr = lfs_le64(node + 48U);
+    if (p->verify_csum) {
+        if (hdr_bytenr != expected_logical) return 0;
+        if (memcmp(node + 32U, p->metadata_uuid, 16U) != 0) return 0;
+    } else {
+        if (hdr_bytenr != 0ULL && hdr_bytenr != expected_logical) return 0;
+    }
+
+    uint32_t nritems = lfs_le32(node + 96U);
+    uint8_t level = node[100];
+    if (level > 7U) return 0;
+
+    size_t data_limit = (size_t)p->nodesize - BTRFS_HEADER_SIZE;
+    if (level == 0U) {
+        size_t max_items = data_limit / 25U;
+        if (nritems > max_items) return 0;
+        for (uint32_t i = 0; i < nritems; i++) {
+            const uint8_t *it = node + BTRFS_HEADER_SIZE + (size_t)i * 25U;
+            uint32_t data_off = lfs_le32(it + 17U);
+            uint32_t data_sz = lfs_le32(it + 21U);
+            if (data_off > data_limit || data_limit - data_off < data_sz) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    size_t max_ptrs = data_limit / 33U;
+    return (nritems <= max_ptrs) ? 1 : 0;
+}
+
+static int btrfs_read_stripe_slice(
+    const legacyfs_t *fs,
+    const btrfs_priv_t *p,
+    const btrfs_stripe_t *st,
+    uint64_t row_nr,
+    uint64_t stripe_len,
+    uint64_t in_stripe_off,
+    size_t len,
+    void *buf
+) {
+    int dev_idx = btrfs_find_dev_idx(p, st->devid);
+    if (dev_idx < 0) return -EIO;
+    if (row_nr > UINT64_MAX / stripe_len) return -EOVERFLOW;
+    uint64_t row_off = row_nr * stripe_len;
+    if (row_off > UINT64_MAX - st->offset) return -EOVERFLOW;
+    uint64_t base = st->offset + row_off;
+    if (in_stripe_off > UINT64_MAX - base) return -EOVERFLOW;
+    return lfs_read_dev_bytes(fs, (size_t)dev_idx, base + in_stripe_off, len, buf);
+}
+
+/* Reconstruct `target_d` for a single RAID5 or RAID6 stripe slice [stripe_off .. stripe_off + len).
+ * Uses O(1) working memory (4 buffers of size `len`) regardless of stripe width.
+ * When `verify_meta_logical != 0`, validates reconstructed metadata node and retries Q if P was corrupt. */
+static int btrfs_raid56_reconstruct_slice(
+    const legacyfs_t *fs,
+    const btrfs_priv_t *p,
+    const btrfs_chunk_map_t *ch,
+    uint64_t full_stripe_nr,
+    size_t rot,
+    size_t nr_data,
+    size_t nparity,
+    size_t target_d,
+    uint64_t stripe_off,
+    size_t len,
+    uint8_t *out,
+    int verify_meta,
+    uint64_t meta_logical
+) {
+    uint8_t *p_acc = (uint8_t *)calloc(1, len);
+    uint8_t *tmp = (uint8_t *)malloc(len);
+    uint8_t *q_acc = (nparity == 2U) ? (uint8_t *)calloc(1, len) : NULL;
+    uint8_t *p_raw = (nparity == 2U) ? (uint8_t *)malloc(len) : NULL;
+    if (!p_acc || !tmp || (nparity == 2U && (!q_acc || !p_raw))) {
+        free(p_acc);
+        free(tmp);
+        free(q_acc);
+        free(p_raw);
+        return -ENOMEM;
+    }
+
+    size_t missing_cnt = 1U; /* target_d is treated as missing/bad */
+    size_t other_missing = SIZE_MAX;
+    int rc = 0;
+
+    /* Accumulate P = XOR_{d known} D_d and Q = XOR_{d known} g^d * D_d in Horner order */
+    for (size_t step_i = 0; step_i < nr_data; step_i++) {
+        size_t d = nr_data - 1U - step_i;
+        int col_ok = 0;
+        if (d != target_d) {
+            size_t sidx = (rot + d) % ch->num_stripes;
+            if (btrfs_read_stripe_slice(fs, p, &ch->stripes[sidx], full_stripe_nr, ch->stripe_len,
+                                        stripe_off, len, tmp) == 0) {
+                col_ok = 1;
+            } else {
+                missing_cnt++;
+                other_missing = d;
+                if (missing_cnt > nparity) {
+                    rc = -EIO;
+                    break;
+                }
+            }
+        }
+
+        if (col_ok) {
+            for (size_t k = 0; k < len; k++) {
+                p_acc[k] ^= tmp[k];
+            }
+            if (nparity == 2U) {
+                for (size_t k = 0; k < len; k++) {
+                    q_acc[k] = btrfs_gf_mul2(q_acc[k]) ^ tmp[k];
+                }
+            }
+        } else if (nparity == 2U) {
+            for (size_t k = 0; k < len; k++) {
+                q_acc[k] = btrfs_gf_mul2(q_acc[k]);
+            }
+        }
+    }
+
+    if (rc != 0) {
+        free(p_acc);
+        free(tmp);
+        free(q_acc);
+        free(p_raw);
+        return rc;
+    }
+
+    size_t p_sidx = (rot + nr_data) % ch->num_stripes;
+    int p_ok = (btrfs_read_stripe_slice(fs, p, &ch->stripes[p_sidx], full_stripe_nr, ch->stripe_len,
+                                        stripe_off, len, (nparity == 2U) ? p_raw : tmp) == 0);
+
+    if (missing_cnt == 1U) {
+        const uint8_t *p_buf = (nparity == 2U) ? p_raw : tmp;
+        if (p_ok) {
+            for (size_t k = 0; k < len; k++) {
+                out[k] = p_buf[k] ^ p_acc[k];
+            }
+            if (!verify_meta || btrfs_verify_node(p, out, meta_logical)) {
+                free(p_acc);
+                free(tmp);
+                free(q_acc);
+                free(p_raw);
+                return 0;
+            }
+            /* Metadata verification failed with P — if RAID6, fall through to try Q */
+            if (nparity < 2U) {
+                free(p_acc);
+                free(tmp);
+                free(q_acc);
+                free(p_raw);
+                return -EIO;
+            }
+        }
+
+        if (nparity == 2U) {
+            size_t q_sidx = (rot + nr_data + 1U) % ch->num_stripes;
+            if (btrfs_read_stripe_slice(fs, p, &ch->stripes[q_sidx], full_stripe_nr, ch->stripe_len,
+                                        stripe_off, len, tmp) == 0) {
+                uint8_t inv_gx = btrfs_gf_pow2(255 - (int)(target_d % 255U));
+                for (size_t k = 0; k < len; k++) {
+                    out[k] = btrfs_gf_mul(inv_gx, tmp[k] ^ q_acc[k]);
+                }
+                rc = (!verify_meta || btrfs_verify_node(p, out, meta_logical)) ? 0 : -EIO;
+                free(p_acc);
+                free(tmp);
+                free(q_acc);
+                free(p_raw);
+                return rc;
+            }
+        }
+
+        free(p_acc);
+        free(tmp);
+        free(q_acc);
+        free(p_raw);
+        return -EIO;
+    }
+
+    /* missing_cnt == 2U && nparity == 2U: solve 2x2 GF(2^8) linear system using P and Q */
+    size_t q_sidx = (rot + nr_data + 1U) % ch->num_stripes;
+    int q_ok = (btrfs_read_stripe_slice(fs, p, &ch->stripes[q_sidx], full_stripe_nr, ch->stripe_len,
+                                        stripe_off, len, tmp) == 0);
+    if (!p_ok || !q_ok || other_missing == SIZE_MAX) {
+        free(p_acc);
+        free(tmp);
+        free(q_acc);
+        free(p_raw);
+        return -EIO;
+    }
+
+    size_t x = (target_d < other_missing) ? target_d : other_missing;
+    size_t y = (target_d < other_missing) ? other_missing : target_d;
+    if (((y - x) % 255U) == 0U) {
+        free(p_acc);
+        free(tmp);
+        free(q_acc);
+        free(p_raw);
+        return -EIO;
+    }
+
+    uint8_t gx = btrfs_gf_pow2((int)(x % 255U));
+    uint8_t gy = btrfs_gf_pow2((int)(y % 255U));
+    uint8_t denom = gx ^ gy;
+    if (denom == 0U) {
+        free(p_acc);
+        free(tmp);
+        free(q_acc);
+        free(p_raw);
+        return -EIO;
+    }
+    uint8_t inv_denom = btrfs_gf_inv(denom);
+
+    for (size_t k = 0; k < len; k++) {
+        uint8_t p_delta = p_raw[k] ^ p_acc[k];
+        uint8_t q_delta = tmp[k] ^ q_acc[k];
+        uint8_t dy = btrfs_gf_mul(inv_denom, q_delta ^ btrfs_gf_mul(gx, p_delta));
+        uint8_t dx = p_delta ^ dy;
+        out[k] = (target_d == x) ? dx : dy;
+    }
+
+    rc = (!verify_meta || btrfs_verify_node(p, out, meta_logical)) ? 0 : -EIO;
+    free(p_acc);
+    free(tmp);
+    free(q_acc);
+    free(p_raw);
+    return rc;
+}
+
+static int btrfs_read_logical_ex(const legacyfs_t *fs, uint64_t logical, size_t len, void *buf, int is_metadata) {
     const btrfs_priv_t *p = (const btrfs_priv_t *)fs->priv;
+    if (len == 0) return 0;
+    if (logical > UINT64_MAX - (uint64_t)len) return -EOVERFLOW;
+
+    /* Single-device fallback when no chunks were parsed */
+    if (p->chunk_count == 0) {
+        if (lfs_device_count(fs) != 1U) return -EIO;
+        int rc = lfs_read_dev_bytes(fs, p->primary_dev_idx, logical, len, buf);
+        if (rc == 0 && is_metadata && !btrfs_verify_node(p, (const uint8_t *)buf, logical)) {
+            return -EIO;
+        }
+        return rc;
+    }
+
     uint8_t *dst = (uint8_t *)buf;
     size_t done = 0;
     while (done < len) {
-        uint64_t phys = 0, avail = 0;
-        int rc = btrfs_map_logical(p, logical + done, &phys, &avail);
-        if (rc != 0) return rc;
-        size_t step = (avail < (uint64_t)(len - done)) ? (size_t)avail : (len - done);
-        if (step == 0) return -EIO;
-        rc = lfs_read_bytes(fs, phys, step, dst + done);
-        if (rc != 0) return rc;
-        done += step;
+        uint64_t cur_log = logical + (uint64_t)done;
+        const btrfs_chunk_map_t *ch = btrfs_find_chunk(p, cur_log);
+        if (!ch) return -EIO;
+
+        uint64_t delta = cur_log - ch->logical;
+        uint64_t chunk_avail = ch->length - delta;
+        size_t rem = len - done;
+        uint64_t profile = ch->type & BTRFS_BG_PROFILE_MASK;
+
+        if (profile == 0ULL ||
+            profile == BTRFS_BG_DUP ||
+            profile == BTRFS_BG_RAID1 ||
+            profile == BTRFS_BG_RAID1C3 ||
+            profile == BTRFS_BG_RAID1C4) {
+            size_t step = (chunk_avail < (uint64_t)rem) ? (size_t)chunk_avail : rem;
+            if (step == 0) return -EIO;
+            int verify_now = (is_metadata && done == 0 && step == len);
+            int ok = 0;
+            for (uint16_t s = 0; s < ch->num_stripes; s++) {
+                int rc = btrfs_read_stripe_slice(fs, p, &ch->stripes[s], 0ULL, ch->stripe_len,
+                                                 delta, step, dst + done);
+                if (rc != 0) continue;
+                if (verify_now && !btrfs_verify_node(p, dst, logical)) continue;
+                ok = 1;
+                break;
+            }
+            if (!ok) return -EIO;
+            done += step;
+            continue;
+        }
+
+        if (profile == BTRFS_BG_RAID0) {
+            uint64_t stripe_nr = delta / ch->stripe_len;
+            uint64_t stripe_off = delta % ch->stripe_len;
+            uint64_t stripe_avail = ch->stripe_len - stripe_off;
+            uint64_t avail = (chunk_avail < stripe_avail) ? chunk_avail : stripe_avail;
+            size_t step = (avail < (uint64_t)rem) ? (size_t)avail : rem;
+            if (step == 0) return -EIO;
+
+            uint16_t sidx = (uint16_t)(stripe_nr % ch->num_stripes);
+            uint64_t srow = stripe_nr / ch->num_stripes;
+            int rc = btrfs_read_stripe_slice(fs, p, &ch->stripes[sidx], srow, ch->stripe_len,
+                                             stripe_off, step, dst + done);
+            if (rc != 0) return rc;
+            done += step;
+            continue;
+        }
+
+        if (profile == BTRFS_BG_RAID10) {
+            uint16_t sub = (ch->sub_stripes >= 1U) ? ch->sub_stripes : 2U;
+            if (ch->num_stripes < sub || (ch->num_stripes % sub) != 0U) return -EIO;
+            uint16_t factor = (uint16_t)(ch->num_stripes / sub);
+
+            uint64_t stripe_nr = delta / ch->stripe_len;
+            uint64_t stripe_off = delta % ch->stripe_len;
+            uint64_t stripe_avail = ch->stripe_len - stripe_off;
+            uint64_t avail = (chunk_avail < stripe_avail) ? chunk_avail : stripe_avail;
+            size_t step = (avail < (uint64_t)rem) ? (size_t)avail : rem;
+            if (step == 0) return -EIO;
+
+            uint16_t base = (uint16_t)((stripe_nr % factor) * sub);
+            uint64_t srow = stripe_nr / factor;
+            int verify_now = (is_metadata && done == 0 && step == len);
+            int ok = 0;
+            for (uint16_t m = 0; m < sub; m++) {
+                int rc = btrfs_read_stripe_slice(fs, p, &ch->stripes[base + m], srow, ch->stripe_len,
+                                                 stripe_off, step, dst + done);
+                if (rc != 0) continue;
+                if (verify_now && !btrfs_verify_node(p, dst, logical)) continue;
+                ok = 1;
+                break;
+            }
+            if (!ok) return -EIO;
+            done += step;
+            continue;
+        }
+
+        if (profile == BTRFS_BG_RAID5 || profile == BTRFS_BG_RAID6) {
+            size_t nparity = (profile == BTRFS_BG_RAID6) ? 2U : 1U;
+            if (ch->num_stripes <= nparity) return -EIO;
+            size_t nr_data = (size_t)ch->num_stripes - nparity;
+            uint64_t full_stripe_bytes = (uint64_t)nr_data * ch->stripe_len;
+
+            uint64_t full_stripe_nr = delta / full_stripe_bytes;
+            uint64_t in_full = delta % full_stripe_bytes;
+            size_t target_d = (size_t)(in_full / ch->stripe_len);
+            uint64_t stripe_off = in_full % ch->stripe_len;
+            uint64_t stripe_avail = ch->stripe_len - stripe_off;
+            uint64_t avail = (chunk_avail < stripe_avail) ? chunk_avail : stripe_avail;
+            size_t step = (avail < (uint64_t)rem) ? (size_t)avail : rem;
+            if (!is_metadata && step > 65536U) step = 65536U;
+            if (step == 0) return -EIO;
+
+            size_t rot = (size_t)(full_stripe_nr % ch->num_stripes);
+            size_t target_sidx = (rot + target_d) % ch->num_stripes;
+            int verify_now = (is_metadata && done == 0 && step == len);
+
+            int rc = btrfs_read_stripe_slice(fs, p, &ch->stripes[target_sidx], full_stripe_nr,
+                                             ch->stripe_len, stripe_off, step, dst + done);
+            if (rc == 0 && (!verify_now || btrfs_verify_node(p, dst, logical))) {
+                done += step;
+                continue;
+            }
+
+            rc = btrfs_raid56_reconstruct_slice(fs, p, ch, full_stripe_nr, rot, nr_data, nparity,
+                                                target_d, stripe_off, step, dst + done,
+                                                verify_now, logical);
+            if (rc != 0) return rc;
+            done += step;
+            continue;
+        }
+
+        return -ENOTSUP;
+    }
+
+    if (is_metadata && !btrfs_verify_node(p, dst, logical)) {
+        return -EIO;
     }
     return 0;
+}
+
+static int btrfs_read_logical(const legacyfs_t *fs, uint64_t logical, size_t len, void *buf) {
+    return btrfs_read_logical_ex(fs, logical, len, buf, 0);
 }
 
 static void btrfs_node_cache_free(btrfs_priv_t *p) {
@@ -241,7 +834,7 @@ static int btrfs_node_get(const legacyfs_t *fs, uint64_t logical, const uint8_t 
             e->data = (uint8_t *)malloc(p->nodesize);
             if (!e->data) return -ENOMEM;
         }
-        int rc = btrfs_read_logical(fs, logical, p->nodesize, e->data);
+        int rc = btrfs_read_logical_ex(fs, logical, p->nodesize, e->data, 1);
         if (rc != 0) {
             e->valid = 0;
             return rc;
@@ -257,7 +850,7 @@ static int btrfs_node_get(const legacyfs_t *fs, uint64_t logical, const uint8_t 
 
     uint8_t *tmp = (uint8_t *)malloc(p->nodesize);
     if (!tmp) return -ENOMEM;
-    int rc = btrfs_read_logical(fs, logical, p->nodesize, tmp);
+    int rc = btrfs_read_logical_ex(fs, logical, p->nodesize, tmp, 1);
     if (rc != 0) {
         free(tmp);
         return rc;
@@ -487,10 +1080,14 @@ static int btrfs_root_item_cb(
     uint32_t data_len,
     void *ctx
 ) {
-    (void)fs;
+    btrfs_priv_t *p = (btrfs_priv_t *)fs->priv;
     uint64_t *out_bytenr = (uint64_t *)ctx;
     if (key->type == BTRFS_ROOT_ITEM_KEY && data_len >= 184U) {
         /* In struct btrfs_root_item: inode(160B) + generation(8B) + root_dirid(8B) -> bytenr at +176 */
+        uint64_t rdir = lfs_le64(data + 168U);
+        if (rdir >= BTRFS_FIRST_FREE_OBJECTID) {
+            p->root_dir_oid = rdir;
+        }
         *out_bytenr = lfs_le64(data + 176U);
         return 1;
     }
@@ -529,7 +1126,7 @@ static int btrfs_root_node_ok(const legacyfs_t *fs, uint64_t logical) {
     if (logical == 0) return 0;
     uint8_t *buf = (uint8_t *)malloc(p->nodesize);
     if (!buf) return 0;
-    int ok = (btrfs_read_logical(fs, logical, p->nodesize, buf) == 0) &&
+    int ok = (btrfs_read_logical_ex(fs, logical, p->nodesize, buf, 1) == 0) &&
              btrfs_validate_node(buf, p->nodesize);
     free(buf);
     return ok;
@@ -550,9 +1147,9 @@ static int btrfs_root_cand_cmp(const void *pa, const void *pb) {
     return 0;
 }
 
-static uint64_t btrfs_find_backup_fs_root(legacyfs_t *fs, const uint8_t sb_fsid[16]) {
+static uint64_t btrfs_find_backup_fs_root(legacyfs_t *fs, const uint8_t meta_uuid[16]) {
     btrfs_priv_t *p = (btrfs_priv_t *)fs->priv;
-    uint64_t scan_limit = fs->part_size;
+    uint64_t scan_limit = lfs_device_size(fs, p->primary_dev_idx);
     if (scan_limit > BTRFS_BACKUP_SCAN_MAX_BYTES) {
         scan_limit = BTRFS_BACKUP_SCAN_MAX_BYTES;
     }
@@ -575,14 +1172,14 @@ static uint64_t btrfs_find_backup_fs_root(legacyfs_t *fs, const uint8_t sb_fsid[
         size_t clen = (scan_limit - chunk_off < (uint64_t)chunk_sz)
             ? (size_t)(scan_limit - chunk_off)
             : chunk_sz;
-        if (lfs_read_bytes(fs, chunk_off, clen, scan_buf) != 0) continue;
+        if (lfs_read_dev_bytes(fs, p->primary_dev_idx, chunk_off, clen, scan_buf) != 0) continue;
 
         for (size_t rel = 0; rel + BTRFS_HEADER_SIZE <= clen; rel += step) {
             uint64_t phys = chunk_off + (uint64_t)rel;
             if (phys + (uint64_t)p->nodesize > scan_limit) break;
 
             const uint8_t *hdr = scan_buf + rel;
-            if (memcmp(hdr + 32U, sb_fsid, 16U) != 0) continue;
+            if (memcmp(hdr + 32U, meta_uuid, 16U) != 0) continue;
             if (lfs_le64(hdr + 88U) != BTRFS_FS_TREE_OBJECTID) continue;
 
             uint64_t gen = lfs_le64(hdr + 80U);
@@ -595,10 +1192,11 @@ static uint64_t btrfs_find_backup_fs_root(legacyfs_t *fs, const uint8_t sb_fsid[
             if (rel + p->nodesize <= clen) {
                 nb = scan_buf + rel;
             } else {
-                if (lfs_read_bytes(fs, phys, p->nodesize, node_buf) != 0) continue;
+                if (lfs_read_dev_bytes(fs, p->primary_dev_idx, phys, p->nodesize, node_buf) != 0) continue;
                 nb = node_buf;
             }
             if (!btrfs_validate_node(nb, p->nodesize)) continue;
+            if (!btrfs_check_block_csum(p->csum_type, nb, p->nodesize, p->verify_csum)) continue;
 
             btrfs_root_cand_t c;
             c.logical = bytenr;
@@ -630,15 +1228,24 @@ static uint64_t btrfs_find_backup_fs_root(legacyfs_t *fs, const uint8_t sb_fsid[
         qsort(cands, cand_count, sizeof(btrfs_root_cand_t), btrfs_root_cand_cmp);
     }
 
+    uint64_t primary_devid = (p->dev_count > 0) ? p->devs[0].devid : 1ULL;
+    for (size_t di = 0; di < p->dev_count; di++) {
+        if (p->devs[di].dev_idx == p->primary_dev_idx) {
+            primary_devid = p->devs[di].devid;
+            break;
+        }
+    }
+
     uint64_t best_readable = 0;
     uint64_t best_readable_phys = 0;
     int best_readable_needs_map = 0;
     for (size_t i = 0; i < cand_count; i++) {
         size_t saved_chunks = p->chunk_count;
         int added_temp = 0;
-        uint64_t mapped_phys = 0;
-        if (btrfs_map_logical(p, cands[i].logical, &mapped_phys, NULL) != 0) {
-            if (btrfs_add_chunk_ex(p, cands[i].logical, p->nodesize, cands[i].phys, 0) == 0 &&
+        if (!btrfs_find_chunk(p, cands[i].logical)) {
+            btrfs_stripe_t st = { primary_devid, cands[i].phys };
+            if (btrfs_add_chunk(p, cands[i].logical, p->nodesize, BTRFS_DEFAULT_STRIPE_LEN,
+                                0ULL, 1U, 1U, &st) == 0 &&
                 p->chunk_count > saved_chunks) {
                 added_temp = 1;
             }
@@ -655,55 +1262,196 @@ static uint64_t btrfs_find_backup_fs_root(legacyfs_t *fs, const uint8_t sb_fsid[
         }
         /* Roll back temporary chunk entry and cached node for rejected candidates */
         if (added_temp) {
-            p->chunk_count = saved_chunks;
+            btrfs_chunks_free_from(p, saved_chunks);
             btrfs_node_cache_invalidate(p, cands[i].logical);
         }
     }
 
     if (best_readable != 0 && best_readable_needs_map) {
-        (void)btrfs_add_chunk_ex(p, best_readable, p->nodesize, best_readable_phys, 0);
+        btrfs_stripe_t st = { primary_devid, best_readable_phys };
+        (void)btrfs_add_chunk(p, best_readable, p->nodesize, BTRFS_DEFAULT_STRIPE_LEN,
+                              0ULL, 1U, 1U, &st);
     }
     return best_readable;
 }
 
-static int btrfs_mount(legacyfs_t *fs) {
-    uint8_t sb[4096];
-    int rc = lfs_read_bytes(fs, BTRFS_SUPER_OFFSET, sizeof(sb), sb);
-    if (rc != 0) return rc;
-    if (memcmp(sb + 64, "_BHRfS_M", 8) != 0) return -EINVAL;
-    uint8_t sb_fsid[16];
-    memcpy(sb_fsid, sb + 32U, 16U);
+static int btrfs_read_device_sb(const legacyfs_t *fs, size_t dev_idx, uint8_t out_sb[4096], int *out_csum_valid) {
+    static const uint64_t sb_offsets[2] = { BTRFS_SUPER_OFFSET, BTRFS_SUPER_BACKUP1_OFFSET };
+    uint64_t dsz = lfs_device_size(fs, dev_idx);
+    uint8_t best_sb[4096];
+    int have_best = 0;
+    int best_csum = 0;
+    uint64_t best_gen = 0;
 
-    uint32_t sectorsize = lfs_le32(sb + 144);
-    uint32_t nodesize = lfs_le32(sb + 148);
-    if (sectorsize < 512U || sectorsize > 65536U || !lfs_is_pow2_u32(sectorsize)) return -EINVAL;
-    if (nodesize < 4096U || nodesize > 65536U || !lfs_is_pow2_u32(nodesize)) return -EINVAL;
+    for (size_t oi = 0; oi < 2U; oi++) {
+        uint64_t off = sb_offsets[oi];
+        if (oi > 0 && dsz > 0 && off + 4096ULL > dsz) continue;
+        uint8_t sb[4096];
+        if (lfs_read_dev_bytes(fs, dev_idx, off, sizeof(sb), sb) != 0) continue;
+        if (memcmp(sb + 64U, "_BHRfS_M", 8U) != 0) continue;
+
+        uint32_t sectorsize = lfs_le32(sb + 144U);
+        uint32_t nodesize = lfs_le32(sb + 148U);
+        if (sectorsize < 512U || sectorsize > 65536U || !lfs_is_pow2_u32(sectorsize)) continue;
+        if (nodesize < 4096U || nodesize > 65536U || !lfs_is_pow2_u32(nodesize)) continue;
+
+        uint16_t csum_type = lfs_le16(sb + 196U);
+        int csum_ok = 0;
+        if (csum_type == BTRFS_CSUM_TYPE_CRC32C) {
+            uint32_t stored = lfs_le32(sb);
+            if (stored != 0U) {
+                if (btrfs_crc32c(sb + 32U, 4096U - 32U) != stored) continue;
+                csum_ok = 1;
+            }
+        } else if (csum_type == BTRFS_CSUM_TYPE_XXHASH64) {
+            uint64_t stored = lfs_le64(sb);
+            if (stored != 0ULL) {
+                if (btrfs_xxhash64(sb + 32U, 4096U - 32U) != stored) continue;
+                csum_ok = 1;
+            }
+        }
+
+        uint64_t gen = lfs_le64(sb + 72U);
+        if (!have_best ||
+            (csum_ok > best_csum) ||
+            (csum_ok == best_csum && gen > best_gen)) {
+            memcpy(best_sb, sb, sizeof(best_sb));
+            have_best = 1;
+            best_csum = csum_ok;
+            best_gen = gen;
+        }
+        /* Primary superblock with valid checksum is sufficient */
+        if (oi == 0 && csum_ok) break;
+    }
+
+    if (!have_best) return -EINVAL;
+    memcpy(out_sb, best_sb, 4096U);
+    if (out_csum_valid) *out_csum_valid = best_csum;
+    return 0;
+}
+
+static int btrfs_mount(legacyfs_t *fs) {
+    size_t ndevs = lfs_device_count(fs);
+    if (ndevs == 0) return -EIO;
+    if (ndevs > BTRFS_MAX_DEVICES) ndevs = BTRFS_MAX_DEVICES;
+
+    typedef struct {
+        int valid;
+        int csum_ok;
+        uint64_t generation;
+        uint64_t devid;
+        uint8_t fsid[16];
+    } sb_scan_t;
+
+    sb_scan_t *scans = (sb_scan_t *)calloc(ndevs, sizeof(sb_scan_t));
+    if (!scans) return -ENOMEM;
+
+    uint8_t primary_sb[4096];
+    int have_primary = 0;
+    size_t primary_idx = 0;
+    int primary_csum_ok = 0;
+    uint64_t primary_gen = 0;
+
+    for (size_t i = 0; i < ndevs; i++) {
+        uint8_t sb[4096];
+        int csum_ok = 0;
+        if (btrfs_read_device_sb(fs, i, sb, &csum_ok) != 0) continue;
+
+        scans[i].valid = 1;
+        scans[i].csum_ok = csum_ok;
+        scans[i].generation = lfs_le64(sb + 72U);
+        scans[i].devid = lfs_le64(sb + 201U); /* dev_item.devid at superblock +0xC9 */
+        memcpy(scans[i].fsid, sb + 32U, 16U);
+
+        if (!have_primary ||
+            (csum_ok > primary_csum_ok) ||
+            (csum_ok == primary_csum_ok && scans[i].generation > primary_gen)) {
+            memcpy(primary_sb, sb, sizeof(primary_sb));
+            have_primary = 1;
+            primary_idx = i;
+            primary_csum_ok = csum_ok;
+            primary_gen = scans[i].generation;
+        }
+    }
+
+    if (!have_primary) {
+        free(scans);
+        return -EINVAL;
+    }
 
     btrfs_priv_t *p = (btrfs_priv_t *)calloc(1, sizeof(btrfs_priv_t));
-    if (!p) return -ENOMEM;
+    if (!p) {
+        free(scans);
+        return -ENOMEM;
+    }
     fs->priv = p;
 
-    p->sectorsize = sectorsize;
-    p->nodesize = nodesize;
-    p->total_bytes = lfs_le64(sb + 112);
-    p->bytes_used = lfs_le64(sb + 120);
-    p->tree_root_logical = lfs_le64(sb + 80);
-    uint64_t chunk_root_logical = lfs_le64(sb + 88);
-    uint64_t root_dir_oid = lfs_le64(sb + 128);
-    p->root_dir_oid = (root_dir_oid >= 256ULL) ? root_dir_oid : BTRFS_FIRST_FREE_OBJECTID;
-    p->sb_devid = lfs_le64(sb + 203U); /* dev_item.devid at superblock +0xCB */
+    p->sectorsize = lfs_le32(primary_sb + 144U);
+    p->nodesize = lfs_le32(primary_sb + 148U);
+    p->csum_type = lfs_le16(primary_sb + 196U);
+    p->verify_csum = primary_csum_ok;
+    memcpy(p->fsid, primary_sb + 32U, 16U);
+    uint64_t incompat_flags = lfs_le64(primary_sb + 188U);
+    if (incompat_flags & BTRFS_INCOMPAT_METADATA_UUID) {
+        memcpy(p->metadata_uuid, primary_sb + 571U, 16U);
+    } else {
+        memcpy(p->metadata_uuid, primary_sb + 32U, 16U);
+    }
+    p->total_bytes = lfs_le64(primary_sb + 112U);
+    p->bytes_used = lfs_le64(primary_sb + 120U);
+    p->tree_root_logical = lfs_le64(primary_sb + 80U);
+    uint64_t chunk_root_logical = lfs_le64(primary_sb + 88U);
+    uint64_t root_dir_oid = lfs_le64(primary_sb + 128U);
+    p->root_dir_oid = (root_dir_oid >= BTRFS_FIRST_FREE_OBJECTID) ? root_dir_oid : BTRFS_FIRST_FREE_OBJECTID;
+    p->primary_dev_idx = primary_idx;
+
+    /* Map every pool member whose FSID matches the primary superblock */
+    for (size_t i = 0; i < ndevs; i++) {
+        if (!scans[i].valid) continue;
+        if (memcmp(scans[i].fsid, p->fsid, 16U) != 0) continue;
+        if (scans[i].devid == 0ULL) continue;
+
+        int updated = 0;
+        for (size_t j = 0; j < p->dev_count; j++) {
+            if (p->devs[j].devid == scans[i].devid) {
+                if (scans[i].generation >= p->devs[j].generation) {
+                    p->devs[j].dev_idx = i;
+                    p->devs[j].generation = scans[i].generation;
+                }
+                updated = 1;
+                break;
+            }
+        }
+        if (!updated && p->dev_count < BTRFS_MAX_DEVICES) {
+            p->devs[p->dev_count].devid = scans[i].devid;
+            p->devs[p->dev_count].dev_idx = i;
+            p->devs[p->dev_count].generation = scans[i].generation;
+            p->dev_count++;
+        }
+    }
+    /* Single-device synthetic images that leave dev_item.devid == 0 map all stripes to device 0 */
+    if (ndevs == 1U && p->dev_count == 0U && scans[primary_idx].devid == 0ULL) {
+        p->single_dev_fallback = 1;
+    }
+    free(scans);
+
+    /* Refresh probe metadata from the winning highest-generation superblock */
+    fs->info.block_size = p->sectorsize;
+    fs->info.total_bytes = p->total_bytes;
+    lfs_format_uuid(p->fsid, fs->info.uuid);
+    lfs_copy_trimmed_label(primary_sb + 299U, 256U, fs->info.label, sizeof(fs->info.label));
 
     /* 1. Bootstrap sys_chunk_array at offset +811 (0x32B) */
-    uint32_t sys_arr_sz = lfs_le32(sb + 160);
+    uint32_t sys_arr_sz = lfs_le32(primary_sb + 160U);
     if (sys_arr_sz > 2048U) sys_arr_sz = 2048U;
     size_t pos = 0;
-    const uint8_t *sys_arr = sb + 811U;
+    const uint8_t *sys_arr = primary_sb + 811U;
     while (pos + 17U + 80U <= sys_arr_sz) {
         btrfs_key_t ck;
         btrfs_parse_key(sys_arr + pos, &ck);
         const uint8_t *ch = sys_arr + pos + 17U;
         uint16_t nstripes = lfs_le16(ch + 44U);
-        if (nstripes == 0) break;
+        if (nstripes == 0 || nstripes > BTRFS_MAX_STRIPES) break;
         size_t item_len = 48U + (size_t)nstripes * 32U;
         if (pos + 17U + item_len > sys_arr_sz) break;
         if (ck.type == BTRFS_CHUNK_ITEM_KEY) {
@@ -729,7 +1477,7 @@ static int btrfs_mount(legacyfs_t *fs) {
     if (fs_root != 0 && btrfs_root_node_ok(fs, fs_root)) {
         p->fs_root_logical = fs_root;
     } else {
-        uint64_t backup_root = btrfs_find_backup_fs_root(fs, sb_fsid);
+        uint64_t backup_root = btrfs_find_backup_fs_root(fs, p->metadata_uuid);
         if (backup_root != 0) {
             p->fs_root_logical = backup_root;
         } else {
@@ -738,6 +1486,7 @@ static int btrfs_mount(legacyfs_t *fs) {
     }
     if (p->fs_root_logical == 0) {
         btrfs_node_cache_free(p);
+        btrfs_chunks_free_from(p, 0);
         free(p->chunks);
         free(p);
         fs->priv = NULL;
@@ -751,6 +1500,7 @@ static void btrfs_unmount(legacyfs_t *fs) {
     btrfs_priv_t *p = (btrfs_priv_t *)fs->priv;
     if (p) {
         btrfs_node_cache_free(p);
+        btrfs_chunks_free_from(p, 0);
         free(p->chunks);
         free(p);
         fs->priv = NULL;

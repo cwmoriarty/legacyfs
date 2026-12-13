@@ -16,9 +16,9 @@ brew install cwmoriarty/tap/legacyfs
 > ```
 
 ### Debian / Ubuntu (`.deb`)
-Download `legacyfs_0.6.2_amd64.deb` or `legacyfs_0.6.2_arm64.deb` from [Releases](https://github.com/cwmoriarty/legacyfs/releases/latest):
+Download `legacyfs_0.7.0_amd64.deb` or `legacyfs_0.7.0_arm64.deb` from [Releases](https://github.com/cwmoriarty/legacyfs/releases/latest):
 ```bash
-sudo apt install ./legacyfs_0.6.2_amd64.deb
+sudo apt install ./legacyfs_0.7.0_amd64.deb
 ```
 Standard Linux `mount` helpers are installed in `/usr/sbin` (restoring user-space mounting for `ReiserFS` removed in Linux 6.13, `SysV` removed in Linux 6.15, `Bcachefs`, `F2FS`, and `OpenZFS`):
 ```bash
@@ -39,21 +39,22 @@ legacyfs ls disk.img /
 legacyfs cat disk.img /etc/hostname
 legacyfs extract disk.img ./recovered_files
 
-# Open a multi-disk OpenZFS pool (stripe, mirror, or RAID-Z1/Z2)
+# Open a multi-disk OpenZFS or Btrfs pool (stripe, mirror, RAID0/1/10/5/6, RAID-Z1/Z2)
 legacyfs ls disk1.img,disk2.img,disk3.img /
 
 # Mount read-only via FUSE3 (Linux) or FUSE-T (macOS)
 fuse-reiserfs disk.img /mnt/reiser
 fuse-bcachefs disk.img /mnt/bcache
+fuse-btrfs disk1.img,disk2.img,disk3.img /mnt/btrfs
 fuse-zfs disk1.img,disk2.img,disk3.img /mnt/tank
 ```
 
 ## Supported Formats
 
 ### Read-Only Mount & Extract (16 Formats)
-- **Modern Linux & Pools:** `Bcachefs` (LZ4, GZIP, and Zstd extents), `F2FS`, `OpenZFS` (single-disk, multi-vdev stripe, mirror failover, RAID-Z1/Z2 with GF(2^8) P+Q parity recovery for up to 2 missing or corrupted disks, LZ4/LZJB/GZIP/ZLE/Zstd decompression), `Btrfs`, `XFS`
+- **Modern Linux & Pools:** `Bcachefs` (LZ4, GZIP, and Zstd extents), `F2FS`, `OpenZFS` (single-disk, multi-vdev stripe, mirror failover, RAID-Z1/Z2 with GF(2^8) P+Q parity recovery for up to 2 missing or corrupted disks, LZ4/LZJB/GZIP/ZLE/Zstd decompression), `Btrfs` (single and multi-device pools across SINGLE/DUP/RAID0/RAID1/RAID1C3/RAID1C4/RAID10/RAID5/RAID6 with degraded P+Q recovery, CRC32C/xxHash64 mirror failover, Zlib/Zstd extents), `XFS`
 - **Archival & Unix:** `ReiserFS` (3.5/3.6), `UFS/UFS2`, `JFS`, `Minix` (v1–v3), `SysV`
-- **Optical & Embedded:** `UDF` (1.02–2.60), `ISO9660` (Rock Ridge), `SquashFS` (4.0), `EROFS`, `CramFS`, `ROMFS`
+- **Optical & Embedded:** `UDF` (1.02–2.60), `ISO9660` (Rock Ridge), `SquashFS` (4.0, Zlib/Zstd), `EROFS`, `CramFS`, `ROMFS`
 
 ### Superblock & Container Identification (37 Formats Total)
 In addition to the 16 mountable formats above, `legacyfs probe` identifies:
