@@ -1696,6 +1696,7 @@ static int btrfs_extent_cb(
     uint64_t req_end = r->req_off + r->req_len;
 
     if (etype == 0) { /* INLINE */
+        const btrfs_priv_t *p = (const btrfs_priv_t *)fs->priv;
         uint32_t inline_sz = data_len - 21U;
         uint64_t ext_len = (comp == 0) ? inline_sz : ram_bytes;
         if (ext_len > (1ULL << 20) || ext_len > UINT64_MAX - ext_file_off) return 0;
@@ -1703,31 +1704,34 @@ static int btrfs_extent_cb(
 
         uint8_t *plain = NULL;
         const uint8_t *src = data + 21U;
-        if (comp == BTRFS_COMPRESS_ZLIB) {
+        if (comp == BTRFS_COMPRESS_ZLIB || comp == BTRFS_COMPRESS_ZSTD) {
             if (ext_len == 0) { r->err = -EIO; return 1; }
-            plain = (uint8_t *)malloc((size_t)ext_len);
-            if (!plain) { r->err = -ENOMEM; return 1; }
-            uLongf dlen = (uLongf)ext_len;
-            if (uncompress(plain, &dlen, src, inline_sz) != Z_OK) {
-                free(plain);
-                r->err = -EIO;
-                return 1;
-            }
-            src = plain;
-            ext_len = dlen;
-        } else if (comp == BTRFS_COMPRESS_ZSTD) {
-            if (ext_len == 0) { r->err = -EIO; return 1; }
-            plain = (uint8_t *)malloc((size_t)ext_len);
+            /* Linux Btrfs may compress a full sector/page into an inline extent while
+             * storing the true logical length in ram_bytes; size the decode buffer up to sectorsize. */
+            uint64_t ssz = p->sectorsize ? (uint64_t)p->sectorsize : 4096ULL;
+            uint64_t dec_cap = ((ext_len + ssz - 1ULL) / ssz) * ssz;
+            if (dec_cap > (1ULL << 20)) dec_cap = (1ULL << 20);
+            plain = (uint8_t *)malloc((size_t)dec_cap);
             if (!plain) { r->err = -ENOMEM; return 1; }
             size_t dlen = 0U;
-            int zrc = lfs_zstd_decompress(src, inline_sz, plain, (size_t)ext_len, &dlen);
-            if (zrc != 0) {
-                free(plain);
-                r->err = (zrc == -ENOMEM) ? -ENOMEM : -EIO;
-                return 1;
+            if (comp == BTRFS_COMPRESS_ZLIB) {
+                uLongf zlen = (uLongf)dec_cap;
+                if (uncompress(plain, &zlen, src, inline_sz) != Z_OK) {
+                    free(plain);
+                    r->err = -EIO;
+                    return 1;
+                }
+                dlen = (size_t)zlen;
+            } else {
+                int zrc = lfs_zstd_decompress(src, inline_sz, plain, (size_t)dec_cap, &dlen);
+                if (zrc != 0) {
+                    free(plain);
+                    r->err = (zrc == -ENOMEM) ? -ENOMEM : -EIO;
+                    return 1;
+                }
             }
             src = plain;
-            ext_len = dlen;
+            if ((uint64_t)dlen < ext_len) ext_len = (uint64_t)dlen;
         } else if (comp != BTRFS_COMPRESS_NONE) {
             r->err = -ENOTSUP;
             return 1;
@@ -1776,13 +1780,17 @@ static int btrfs_extent_cb(
     }
 
     if (comp == BTRFS_COMPRESS_ZLIB || comp == BTRFS_COMPRESS_ZSTD) {
+        const btrfs_priv_t *p = (const btrfs_priv_t *)fs->priv;
         if (disk_num_bytes == 0 || disk_num_bytes > (4ULL << 20) ||
             ram_bytes == 0 || ram_bytes > (16ULL << 20)) {
             r->err = -EIO;
             return 1;
         }
+        uint64_t ssz = p->sectorsize ? (uint64_t)p->sectorsize : 4096ULL;
+        uint64_t dec_cap = ((ram_bytes + ssz - 1ULL) / ssz) * ssz;
+        if (dec_cap > (16ULL << 20)) dec_cap = (16ULL << 20);
         uint8_t *cbuf = (uint8_t *)malloc((size_t)disk_num_bytes);
-        uint8_t *ubuf = (uint8_t *)malloc((size_t)ram_bytes);
+        uint8_t *ubuf = (uint8_t *)malloc((size_t)dec_cap);
         if (!cbuf || !ubuf) {
             free(cbuf);
             free(ubuf);
@@ -1794,13 +1802,13 @@ static int btrfs_extent_cb(
             size_t dlen = 0U;
             int dec_ok = 0;
             if (comp == BTRFS_COMPRESS_ZLIB) {
-                uLongf zlen = (uLongf)ram_bytes;
+                uLongf zlen = (uLongf)dec_cap;
                 if (uncompress(ubuf, &zlen, cbuf, (uLong)disk_num_bytes) == Z_OK) {
                     dlen = (size_t)zlen;
                     dec_ok = 1;
                 }
             } else {
-                if (lfs_zstd_decompress(cbuf, (size_t)disk_num_bytes, ubuf, (size_t)ram_bytes, &dlen) == 0) {
+                if (lfs_zstd_decompress(cbuf, (size_t)disk_num_bytes, ubuf, (size_t)dec_cap, &dlen) == 0) {
                     dec_ok = 1;
                 }
             }

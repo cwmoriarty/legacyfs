@@ -207,6 +207,7 @@ static int cmd_cat(const char *target, const char *const *extra_devs, size_t ext
     legacyfs_attr_t attr;
     rc = legacyfs_getattr(fs, ino, &attr);
     if (rc != 0) {
+        fprintf(stderr, "getattr '%s' failed: %s\n", path, strerror(-rc));
         legacyfs_close(fs);
         return 1;
     }
@@ -216,8 +217,13 @@ static int cmd_cat(const char *target, const char *const *extra_devs, size_t ext
     while (off < attr.size) {
         size_t got = 0;
         rc = legacyfs_read(fs, ino, off, sizeof(buf), buf, &got);
-        if (rc != 0 || got == 0) break;
+        if (rc != 0) {
+            fprintf(stderr, "read '%s' at %llu failed: %s\n", path, (unsigned long long)off, strerror(-rc));
+            break;
+        }
+        if (got == 0) break;
         if (fwrite(buf, 1, got, stdout) != got) {
+            fprintf(stderr, "write stdout failed\n");
             rc = -EIO;
             break;
         }
