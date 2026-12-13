@@ -166,6 +166,34 @@ static int ufs_map_frag(legacyfs_t *fs, const ufs_inode_t *ui, uint64_t lblk, in
                 frag = p->is_ufs2 ? (int64_t)lfs_le64(ibuf + l2 * 8) : (int32_t)lfs_le32(ibuf + l2 * 4);
             }
         }
+    } else if (ptrs > 0 && (lblk - ptrs - ptrs * ptrs) / ptrs < ptrs * ptrs) {
+        uint64_t idx = lblk - ptrs - ptrs * ptrs;
+        uint64_t p2 = ptrs * ptrs;
+        if (ui->ib[2] > 0) {
+            if (lfs_read_bytes(fs, (uint64_t)ui->ib[2] * p->fsize, p->bsize, ibuf) != 0) {
+                free(ibuf);
+                return -EIO;
+            }
+            uint64_t l1 = idx / p2;
+            uint64_t rem = idx % p2;
+            uint64_t l2 = rem / ptrs;
+            uint64_t l3 = rem % ptrs;
+            int64_t dind_frag = p->is_ufs2 ? (int64_t)lfs_le64(ibuf + l1 * 8) : (int32_t)lfs_le32(ibuf + l1 * 4);
+            if (dind_frag > 0) {
+                if (lfs_read_bytes(fs, (uint64_t)dind_frag * p->fsize, p->bsize, ibuf) != 0) {
+                    free(ibuf);
+                    return -EIO;
+                }
+                int64_t ind_frag = p->is_ufs2 ? (int64_t)lfs_le64(ibuf + l2 * 8) : (int32_t)lfs_le32(ibuf + l2 * 4);
+                if (ind_frag > 0) {
+                    if (lfs_read_bytes(fs, (uint64_t)ind_frag * p->fsize, p->bsize, ibuf) != 0) {
+                        free(ibuf);
+                        return -EIO;
+                    }
+                    frag = p->is_ufs2 ? (int64_t)lfs_le64(ibuf + l3 * 8) : (int32_t)lfs_le32(ibuf + l3 * 4);
+                }
+            }
+        }
     }
 
     free(ibuf);
@@ -583,7 +611,7 @@ static int jfs_decode_leaf_entry(
 
     uint16_t u16[256];
     size_t got_chars = 0;
-    size_t head_cap = has_dir_index_field ? 12U : 13U;
+    size_t head_cap = has_dir_index_field ? 11U : 13U;
     size_t take = namlen < head_cap ? namlen : head_cap;
     for (size_t i = 0; i < take; i++) {
         u16[got_chars++] = lfs_le16(slot + 6U + i * 2U);

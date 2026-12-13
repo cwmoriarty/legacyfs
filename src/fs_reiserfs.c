@@ -86,18 +86,25 @@ typedef int (*rfs_item_visitor_fn)(
     void *ctx
 );
 
-static int rfs_visit_object_node(
+#define RFS_MAX_TREE_VISITS 65536U
+
+static int rfs_visit_object_node_impl(
     legacyfs_t *fs,
     uint32_t block_nr,
     uint32_t target_dir_id,
     uint32_t target_obj_id,
     int depth,
     rfs_item_visitor_fn visitor,
-    void *vctx
+    void *vctx,
+    uint32_t *visits
 ) {
     const rfs_priv_t *p = (const rfs_priv_t *)fs->priv;
     if (depth > 8 || block_nr == 0 || block_nr >= p->block_count) {
         return -EIO;
+    }
+    if (visits) {
+        if (*visits >= RFS_MAX_TREE_VISITS) return -ELOOP;
+        (*visits)++;
     }
 
     uint8_t *blk = (uint8_t *)malloc(p->block_size);
@@ -135,7 +142,7 @@ static int rfs_visit_object_node(
             int stop = visitor(fs, &k, ec, iver, blk + iloc, ilen, vctx);
             if (stop != 0) {
                 free(blk);
-                return stop > 0 ? 0 : stop;
+                return stop;
             }
         }
         free(blk);
@@ -172,7 +179,7 @@ static int rfs_visit_object_node(
             }
         }
         uint32_t child_blk = lfs_le32(blk + dc_off + (size_t)i * 8U);
-        int sub = rfs_visit_object_node(fs, child_blk, target_dir_id, target_obj_id, depth + 1, visitor, vctx);
+        int sub = rfs_visit_object_node_impl(fs, child_blk, target_dir_id, target_obj_id, depth + 1, visitor, vctx, visits);
         if (sub != 0) {
             free(blk);
             return sub;
@@ -181,6 +188,20 @@ static int rfs_visit_object_node(
 
     free(blk);
     return 0;
+}
+
+static int rfs_visit_object_node(
+    legacyfs_t *fs,
+    uint32_t block_nr,
+    uint32_t target_dir_id,
+    uint32_t target_obj_id,
+    int depth,
+    rfs_item_visitor_fn visitor,
+    void *vctx
+) {
+    uint32_t visits = 0;
+    int rc = rfs_visit_object_node_impl(fs, block_nr, target_dir_id, target_obj_id, depth, visitor, vctx, &visits);
+    return (rc > 0) ? 0 : rc;
 }
 
 static int rfs_mount(legacyfs_t *fs) {
@@ -274,9 +295,9 @@ static int rfs_stat_visitor(
         a->size = lfs_le64(body + 8);
         a->uid = lfs_le32(body + 16);
         a->gid = lfs_le32(body + 20);
-        a->ctime_sec = lfs_le32(body + 24);
+        a->atime_sec = lfs_le32(body + 24);
         a->mtime_sec = lfs_le32(body + 28);
-        a->atime_sec = lfs_le32(body + 32);
+        a->ctime_sec = lfs_le32(body + 32);
         a->blocks_512 = lfs_le32(body + 36);
         a->ftype = lfs_mode_to_ftype(a->mode);
         sctx->found = 1;

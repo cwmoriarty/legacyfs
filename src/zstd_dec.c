@@ -595,7 +595,13 @@ static const uint8_t k_ml_bits[53] = {
 
 /* ---------- Frame State & Compressed Block Decoder ---------- */
 
-#define ZSTD_SMALL_LIT_SIZE     4096U
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define LFS_ZSTD_TLS _Thread_local
+#elif defined(__GNUC__) || defined(__clang__)
+#define LFS_ZSTD_TLS __thread
+#else
+#define LFS_ZSTD_TLS
+#endif
 
 typedef struct {
     uint64_t window_size;
@@ -608,17 +614,33 @@ typedef struct {
     zstd_fse_table_t ml_tbl;
     uint8_t *lit_heap;
     size_t lit_heap_cap;
-    uint8_t small_lit[ZSTD_SMALL_LIT_SIZE];
+    uint8_t lit_scratch[ZSTD_MAX_BLOCK_SIZE];
 } zstd_frame_state_t;
 
+/* Thread-local reusable Zstd decode workspace and cached predefined FSE tables:
+ * eliminates per-call heap allocations and repeated predefined-table rebuilds. */
+static LFS_ZSTD_TLS zstd_frame_state_t g_zstd_ws;
+static LFS_ZSTD_TLS int g_zstd_predef_ready = 0;
+static LFS_ZSTD_TLS zstd_fse_table_t g_zstd_predef_ll;
+static LFS_ZSTD_TLS zstd_fse_table_t g_zstd_predef_of;
+static LFS_ZSTD_TLS zstd_fse_table_t g_zstd_predef_ml;
+
+static void zstd_ensure_predef_tables(void) {
+    if (!g_zstd_predef_ready) {
+        (void)zstd_fse_build_table(&g_zstd_predef_ll, k_ll_default_dist, 35U, 6U);
+        (void)zstd_fse_build_table(&g_zstd_predef_of, k_of_default_dist, 28U, 5U);
+        (void)zstd_fse_build_table(&g_zstd_predef_ml, k_ml_default_dist, 52U, 6U);
+        g_zstd_predef_ready = 1;
+    }
+}
+
 static uint8_t *zstd_get_lit_buf(zstd_frame_state_t *st, size_t need) {
-    if (need <= ZSTD_SMALL_LIT_SIZE) return st->small_lit;
+    if (need <= ZSTD_MAX_BLOCK_SIZE) return st->lit_scratch;
     if (need > st->lit_heap_cap) {
-        size_t ncap = (need <= 16384U) ? 16384U : ((need <= 65536U) ? 65536U : ZSTD_MAX_BLOCK_SIZE);
-        uint8_t *nb = (uint8_t *)realloc(st->lit_heap, ncap);
+        uint8_t *nb = (uint8_t *)realloc(st->lit_heap, need);
         if (!nb) return NULL;
         st->lit_heap = nb;
-        st->lit_heap_cap = ncap;
+        st->lit_heap_cap = need;
     }
     return st->lit_heap;
 }
@@ -627,17 +649,16 @@ static int zstd_load_seq_table(
     uint8_t mode,
     const uint8_t *src,
     size_t avail,
-    const int16_t *def_dist,
-    unsigned def_max_sym,
-    unsigned def_log,
+    const zstd_fse_table_t *predef_tbl,
     unsigned max_sym,
     unsigned max_log,
     zstd_fse_table_t *tbl,
     size_t *out_consumed
 ) {
     *out_consumed = 0U;
-    if (mode == 0U) { /* Predefined */
-        return zstd_fse_build_table(tbl, def_dist, def_max_sym, def_log);
+    if (mode == 0U) { /* Predefined (copy cached table) */
+        *tbl = *predef_tbl;
+        return 0;
     }
     if (mode == 1U) { /* RLE */
         if (avail < 1U || src[0] > max_sym) return -EIO;
@@ -823,17 +844,17 @@ static int zstd_decode_compressed_block(
 
     size_t used = 0U;
     if (zstd_load_seq_table(ll_mode, blk + pos, blk_len - pos,
-                            k_ll_default_dist, 35U, 6U, 35U, 9U, &st->ll_tbl, &used) != 0) {
+                            &g_zstd_predef_ll, 35U, 9U, &st->ll_tbl, &used) != 0) {
         return -EIO;
     }
     pos += used;
     if (zstd_load_seq_table(of_mode, blk + pos, blk_len - pos,
-                            k_of_default_dist, 28U, 5U, 31U, 8U, &st->of_tbl, &used) != 0) {
+                            &g_zstd_predef_of, 31U, 8U, &st->of_tbl, &used) != 0) {
         return -EIO;
     }
     pos += used;
     if (zstd_load_seq_table(ml_mode, blk + pos, blk_len - pos,
-                            k_ml_default_dist, 52U, 6U, 52U, 9U, &st->ml_tbl, &used) != 0) {
+                            &g_zstd_predef_ml, 52U, 9U, &st->ml_tbl, &used) != 0) {
         return -EIO;
     }
     pos += used;
@@ -983,13 +1004,14 @@ int lfs_zstd_decompress(
     if (out_len) *out_len = 0U;
     if (!src || (!dst && dst_cap > 0U) || src_len < 4U) return -EINVAL;
 
-    zstd_frame_state_t st;
-    st.huf.valid = 0;
-    st.ll_tbl.valid = 0;
-    st.of_tbl.valid = 0;
-    st.ml_tbl.valid = 0;
-    st.lit_heap = NULL;
-    st.lit_heap_cap = 0U;
+    zstd_ensure_predef_tables();
+    zstd_frame_state_t *st = &g_zstd_ws;
+    st->huf.valid = 0;
+    st->ll_tbl.valid = 0;
+    st->of_tbl.valid = 0;
+    st->ml_tbl.valid = 0;
+    st->lit_heap = NULL;
+    st->lit_heap_cap = 0U;
 
     size_t pos = 0U;
     size_t dst_pos = 0U;
@@ -1042,7 +1064,9 @@ int lfs_zstd_decompress(
         uint8_t has_cksum = (fhd >> 2) & 1U;
         uint8_t dict_id_flag = fhd & 3U;
 
-        if (unused_bit != 0U || reserved_bit != 0U) {
+        /* RFC 8878 §3.1.1.1.1: Unused_bit (bit 4) is ignored by decoders; only Reserved_bit (bit 3) must be 0 */
+        (void)unused_bit;
+        if (reserved_bit != 0U) {
             rc = -EIO;
             break;
         }
@@ -1108,18 +1132,18 @@ int lfs_zstd_decompress(
         }
 
         /* Reset per-frame decoding state */
-        st.window_size = window_size;
-        st.max_blk_size = (window_size < (uint64_t)ZSTD_MAX_BLOCK_SIZE)
+        st->window_size = window_size;
+        st->max_blk_size = (window_size < (uint64_t)ZSTD_MAX_BLOCK_SIZE)
             ? (size_t)window_size
             : (size_t)ZSTD_MAX_BLOCK_SIZE;
-        st.frame_start = dst_pos;
-        st.rep[0] = 1U;
-        st.rep[1] = 4U;
-        st.rep[2] = 8U;
-        st.huf.valid = 0;
-        st.ll_tbl.valid = 0;
-        st.of_tbl.valid = 0;
-        st.ml_tbl.valid = 0;
+        st->frame_start = dst_pos;
+        st->rep[0] = 1U;
+        st->rep[1] = 4U;
+        st->rep[2] = 8U;
+        st->huf.valid = 0;
+        st->ll_tbl.valid = 0;
+        st->of_tbl.valid = 0;
+        st->ml_tbl.valid = 0;
 
         /* Decode data blocks */
         int last_block = 0;
@@ -1134,7 +1158,7 @@ int lfs_zstd_decompress(
             uint32_t btype = (bh >> 1) & 3U;
             size_t bsize = (size_t)(bh >> 3);
 
-            if (btype == 3U || bsize > st.max_blk_size) {
+            if (btype == 3U || bsize > st->max_blk_size) {
                 rc = -EIO;
                 break;
             }
@@ -1157,14 +1181,14 @@ int lfs_zstd_decompress(
                 }
             } else { /* Compressed block */
                 if (bsize == 0U || bsize > src_len - pos) { rc = -EIO; break; }
-                rc = zstd_decode_compressed_block(&st, src + pos, bsize, dst, dst_cap, &dst_pos);
+                rc = zstd_decode_compressed_block(st, src + pos, bsize, dst, dst_cap, &dst_pos);
                 if (rc != 0) break;
                 pos += bsize;
             }
         }
         if (rc != 0) break;
 
-        size_t frame_out = dst_pos - st.frame_start;
+        size_t frame_out = dst_pos - st->frame_start;
         if (has_fcs && frame_out != fcs) {
             rc = -EIO;
             break;
@@ -1175,7 +1199,7 @@ int lfs_zstd_decompress(
             uint32_t expected_ck = lfs_le32(src + pos);
             pos += 4U;
             static const uint8_t k_empty_byte = 0U;
-            const uint8_t *ck_src = (frame_out > 0U) ? (dst + st.frame_start) : &k_empty_byte;
+            const uint8_t *ck_src = (frame_out > 0U) ? (dst + st->frame_start) : &k_empty_byte;
             uint32_t got_ck = zstd_xxhash64_low32(ck_src, frame_out);
             if (got_ck != expected_ck) {
                 rc = -EIO;
@@ -1186,7 +1210,9 @@ int lfs_zstd_decompress(
         decoded_frames++;
     }
 
-    free(st.lit_heap);
+    free(st->lit_heap);
+    st->lit_heap = NULL;
+    st->lit_heap_cap = 0U;
 
     if (rc != 0) return rc;
     if (decoded_frames == 0) return -EIO;

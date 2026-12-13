@@ -21,6 +21,11 @@ typedef struct {
     uint64_t dir_table_start;
     uint64_t frag_table_start;
     uint32_t frag_count;
+    /* 1-entry decompressed data block cache (avoids re-decompressing 128 KiB+ blocks per chunk) */
+    uint8_t *blk_cache_buf;
+    uint64_t blk_cache_disk_pos;
+    uint32_t blk_cache_raw_sz;
+    int      blk_cache_valid;
 } sqfs_priv_t;
 
 static int sqfs_decompress_buf(uint16_t comp, const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
@@ -120,7 +125,11 @@ static int sqfs_mount(legacyfs_t *fs) {
 }
 
 static void sqfs_unmount(legacyfs_t *fs) {
-    free(fs->priv);
+    sqfs_priv_t *p = (sqfs_priv_t *)fs->priv;
+    if (p) {
+        free(p->blk_cache_buf);
+        free(p);
+    }
     fs->priv = NULL;
 }
 
@@ -417,6 +426,7 @@ static int sqfs_read(legacyfs_t *fs, uint64_t ino, uint64_t offset, size_t lengt
     uint8_t *dst = (uint8_t *)buffer;
     size_t done = 0;
 
+    sqfs_priv_t *pmut = (sqfs_priv_t *)fs->priv;
     while (done < to_read) {
         uint64_t cur = offset + done;
         uint64_t target_blk = cur / p->block_size;
@@ -435,6 +445,9 @@ static int sqfs_read(legacyfs_t *fs, uint64_t ino, uint64_t offset, size_t lengt
             int uncomp = (raw_sz & 0x01000000U) != 0;
             if (dsz == 0) {
                 memset(dst + done, 0, chunk);
+            } else if (pmut->blk_cache_valid && pmut->blk_cache_buf &&
+                       pmut->blk_cache_disk_pos == disk_cursor && pmut->blk_cache_raw_sz == raw_sz) {
+                memcpy(dst + done, pmut->blk_cache_buf + boff, chunk);
             } else {
                 if (dsz > p->block_size * 2U) { rc = -EIO; break; }
                 rc = lfs_read_bytes(fs, disk_cursor, dsz, cbuf);
@@ -448,10 +461,20 @@ static int sqfs_read(legacyfs_t *fs, uint64_t ino, uint64_t offset, size_t lengt
                     rc = sqfs_decompress_buf(p->compression, cbuf, dsz, ubuf, p->block_size, &ulen);
                     if (rc != 0) break;
                 }
+                if (!pmut->blk_cache_buf) {
+                    pmut->blk_cache_buf = (uint8_t *)malloc(p->block_size);
+                }
+                if (pmut->blk_cache_buf) {
+                    memcpy(pmut->blk_cache_buf, ubuf, p->block_size);
+                    pmut->blk_cache_disk_pos = disk_cursor;
+                    pmut->blk_cache_raw_sz = raw_sz;
+                    pmut->blk_cache_valid = 1;
+                }
                 memcpy(dst + done, ubuf + boff, chunk);
             }
         } else {
             /* Tail stored in fragment */
+            if (boff > UINT32_MAX || si.frag_off > UINT32_MAX - (uint32_t)boff) { rc = -EOVERFLOW; break; }
             rc = sqfs_read_fragment(fs, si.frag_idx, si.frag_off + (uint32_t)boff, chunk, dst + done);
             if (rc != 0) break;
         }
@@ -543,7 +566,9 @@ static int erofs_load_inode(legacyfs_t *fs, uint64_t ino, erofs_inode_t *out) {
     if (ino == 0) return -ENOENT;
     const erofs_priv_t *p = (const erofs_priv_t *)fs->priv;
     uint64_t nid = ino - 1ULL;
-    uint64_t ioff = (uint64_t)p->meta_blkaddr * p->block_size + nid * 32ULL;
+    uint64_t meta_base = (uint64_t)p->meta_blkaddr * (uint64_t)p->block_size;
+    if (nid > (UINT64_MAX - meta_base) / 32ULL) return -EOVERFLOW;
+    uint64_t ioff = meta_base + nid * 32ULL;
 
     uint8_t raw[64];
     int rc = lfs_read_bytes(fs, ioff, 32, raw);
@@ -664,7 +689,7 @@ static int erofs_readdir(legacyfs_t *fs, uint64_t dir_ino, legacyfs_readdir_cb c
             uint64_t child_nid = lfs_le64(de + 0);
             uint16_t noff = lfs_le16(de + 8);
             uint8_t ft_raw = de[10];
-            uint16_t nend = (i + 1U < count) ? lfs_le16(blk + (size_t)(i + 1U) * 12U + 8U) : (uint16_t)got;
+            size_t nend = (i + 1U < count) ? (size_t)lfs_le16(blk + (size_t)(i + 1U) * 12U + 8U) : got;
             if (noff >= got || nend > got || nend <= noff) continue;
 
             size_t nlen = 0;

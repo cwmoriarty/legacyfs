@@ -92,7 +92,7 @@ static int udf_mount(legacyfs_t *fs) {
     if (vds_blocks > 64U) vds_blocks = 64U;
 
     for (uint32_t b = 0; b < vds_blocks; b++) {
-        if (lfs_read_bytes(fs, (uint64_t)(mvds_loc + b) * bsize, bsize, blk) != 0) break;
+        if (lfs_read_bytes(fs, ((uint64_t)mvds_loc + (uint64_t)b) * bsize, bsize, blk) != 0) break;
         uint16_t tag = lfs_le16(blk + 0);
         if (tag == UDF_TAG_TD || tag == 0) break;
         if (tag == UDF_TAG_PD) {
@@ -115,7 +115,7 @@ static int udf_mount(legacyfs_t *fs) {
     }
     if (!have_pd || !have_lvd || part_len == 0) return -EINVAL;
 
-    if (lfs_read_bytes(fs, (uint64_t)(part_start + fsd_lbn) * bsize, bsize, blk) != 0) return -EIO;
+    if (lfs_read_bytes(fs, ((uint64_t)part_start + (uint64_t)fsd_lbn) * bsize, bsize, blk) != 0) return -EIO;
     if (lfs_le16(blk + 0) != UDF_TAG_FSD) return -EINVAL;
 
     uint32_t root_lbn = lfs_le32(blk + 400 + 4);
@@ -268,13 +268,31 @@ static int udf_read_fe_bytes(
     if (rec_sz == 0U) return -ENOTSUP;
 
     uint64_t cur_file_off = 0;
-    for (uint32_t pos = 0; pos + rec_sz <= ad_len; pos += (uint32_t)rec_sz) {
-        uint32_t raw_len = lfs_le32(ad_ptr + pos);
+    uint8_t aed_blk[4096];
+    const uint8_t *cur_ad = ad_ptr;
+    uint32_t cur_ad_len = ad_len;
+    unsigned int aed_hops = 0;
+    for (uint32_t pos = 0; pos + rec_sz <= cur_ad_len; ) {
+        uint32_t raw_len = lfs_le32(cur_ad + pos);
         uint32_t ext_type = (raw_len >> 30) & 0x3U;
         uint32_t ext_len = raw_len & 0x3FFFFFFFU;
-        if (ext_len == 0 || ext_type == 3U) break; /* End of descriptors */
+        uint32_t lbn = lfs_le32(cur_ad + pos + 4U);
+        if (ext_len == 0) break;
 
-        uint32_t lbn = lfs_le32(ad_ptr + pos + 4U);
+        if (ext_type == 3U) {
+            /* Continuation Allocation Extent Descriptor (ECMA-167 4/14.5, tag 258) */
+            if (++aed_hops > 64U || lbn >= p->part_len_blocks) return -EIO;
+            rc = lfs_read_bytes(fs, ((uint64_t)p->part_start_lba + (uint64_t)lbn) * p->bsize, p->bsize, aed_blk);
+            if (rc != 0) return rc;
+            if (lfs_le16(aed_blk + 0) != 258U) return -EIO;
+            uint32_t next_ad_len = lfs_le32(aed_blk + 20U);
+            if (24U + next_ad_len > p->bsize) return -EIO;
+            cur_ad = aed_blk + 24U;
+            cur_ad_len = next_ad_len;
+            pos = 0;
+            continue;
+        }
+
         uint64_t req_end = offset + to_read;
         if (ext_len > UINT64_MAX - cur_file_off) return -EOVERFLOW;
         if (cur_file_off < req_end && cur_file_off + ext_len > offset) {
@@ -282,12 +300,14 @@ static int udf_read_fe_bytes(
             uint64_t ov_end = (req_end < cur_file_off + ext_len) ? req_end : (cur_file_off + ext_len);
             size_t copy_len = (size_t)(ov_end - ov_start);
             if (ext_type == 0U) { /* Recorded and allocated */
-                uint64_t phys = ((uint64_t)p->part_start_lba + lbn) * p->bsize + (ov_start - cur_file_off);
+                if (lbn >= p->part_len_blocks) return -EIO;
+                uint64_t phys = ((uint64_t)p->part_start_lba + (uint64_t)lbn) * p->bsize + (ov_start - cur_file_off);
                 rc = lfs_read_bytes(fs, phys, copy_len, dst + (ov_start - offset));
                 if (rc != 0) return rc;
             }
         }
         cur_file_off += ext_len;
+        pos += (uint32_t)rec_sz;
     }
 
     *out_read = to_read;

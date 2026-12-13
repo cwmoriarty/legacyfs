@@ -88,7 +88,7 @@ static int xfs_mount(legacyfs_t *fs) {
 
     if (bsize < 512U || bsize > 65536U || !lfs_is_pow2_u32(bsize)) return -EINVAL;
     if (inodesz < 256U || inodesz > 2048U || !lfs_is_pow2_u32(inodesz)) return -EINVAL;
-    if ((1U << blocklog) != bsize || inopblog > 16 || agblklog == 0 || agblklog > 32) return -EINVAL;
+    if (blocklog < 9 || blocklog > 16 || (1U << blocklog) != bsize || inopblog > 16 || agblklog == 0 || agblklog > 32) return -EINVAL;
     if (agblocks == 0 || agcount == 0) return -EINVAL;
 
     xfs_priv_t *p = (xfs_priv_t *)calloc(1, sizeof(xfs_priv_t));
@@ -171,8 +171,8 @@ static int xfs_load_dinode(
     uint64_t nextents = lfs_be32(buf + 76);
     if (ver >= 3) {
         uint64_t flags2 = lfs_be64(buf + 120);
-        if ((flags2 & (1ULL << 4)) != 0) { /* XFS_DIFLAG2_NREXT64 */
-            nextents = lfs_be64(buf + 16);
+        if ((flags2 & (1ULL << 4)) != 0) { /* XFS_DIFLAG2_NREXT64: di_big_nextents is at +24 */
+            nextents = lfs_be64(buf + 24);
         }
     }
 
@@ -202,9 +202,19 @@ static int xfs_getattr(legacyfs_t *fs, uint64_t ino, legacyfs_attr_t *out) {
     out->size = lfs_be64(di + 56);
     const xfs_priv_t *p = (const xfs_priv_t *)fs->priv;
     out->blocks_512 = (lfs_be64(di + 64) * (uint64_t)p->blocksize) / 512ULL;
-    out->atime_sec = (int32_t)lfs_be32(di + 32);
-    out->mtime_sec = (int32_t)lfs_be32(di + 40);
-    out->ctime_sec = (int32_t)lfs_be32(di + 48);
+    if (ver >= 3 && (lfs_be64(di + 120) & (1ULL << 3)) != 0) {
+        /* XFS_DIFLAG2_BIGTIME: unsigned 64-bit ns since -2^31 epoch */
+        uint64_t at_ns = lfs_be64(di + 32);
+        uint64_t mt_ns = lfs_be64(di + 40);
+        uint64_t ct_ns = lfs_be64(di + 48);
+        out->atime_sec = (int64_t)(at_ns / 1000000000ULL) - 2147483648LL;
+        out->mtime_sec = (int64_t)(mt_ns / 1000000000ULL) - 2147483648LL;
+        out->ctime_sec = (int64_t)(ct_ns / 1000000000ULL) - 2147483648LL;
+    } else {
+        out->atime_sec = (int32_t)lfs_be32(di + 32);
+        out->mtime_sec = (int32_t)lfs_be32(di + 40);
+        out->ctime_sec = (int32_t)lfs_be32(di + 48);
+    }
     return 0;
 }
 
@@ -228,8 +238,14 @@ static int xfs_ext_push(xfs_ext_vec_t *v, const xfs_extent_t *e) {
     return 0;
 }
 
-static int xfs_collect_bmbt_block(legacyfs_t *fs, uint64_t fsb, int depth, xfs_ext_vec_t *vec) {
+#define XFS_MAX_BMBT_VISITS 65536U
+
+static int xfs_collect_bmbt_block(legacyfs_t *fs, uint64_t fsb, int depth, xfs_ext_vec_t *vec, uint32_t *visits) {
     if (depth > 8) return -EIO;
+    if (visits) {
+        if (*visits >= XFS_MAX_BMBT_VISITS) return -ELOOP;
+        (*visits)++;
+    }
     const xfs_priv_t *p = (const xfs_priv_t *)fs->priv;
     uint64_t byte_off = xfs_fsb_to_byte(p, fsb);
     if (byte_off == UINT64_MAX) return -EIO;
@@ -270,7 +286,7 @@ static int xfs_collect_bmbt_block(legacyfs_t *fs, uint64_t fsb, int depth, xfs_e
         size_t ptr_base = hdr_sz + max_ptrs * 8U;
         for (uint16_t i = 0; i < numrecs; i++) {
             uint64_t child_fsb = lfs_be64(blk + ptr_base + (size_t)i * 8U);
-            rc = xfs_collect_bmbt_block(fs, child_fsb, depth + 1, vec);
+            rc = xfs_collect_bmbt_block(fs, child_fsb, depth + 1, vec, visits);
             if (rc != 0) break;
         }
     }
@@ -295,7 +311,11 @@ static int xfs_load_extents(
             xfs_extent_t ext;
             xfs_unpack_bmbt(fork + i * 16U, &ext);
             int rc = xfs_ext_push(vec, &ext);
-            if (rc != 0) return rc;
+            if (rc != 0) {
+                free(vec->items);
+                memset(vec, 0, sizeof(*vec));
+                return rc;
+            }
         }
         return 0;
     }
@@ -310,17 +330,26 @@ static int xfs_load_extents(
                 xfs_extent_t ext;
                 xfs_unpack_bmbt(fork + 4U + (size_t)i * 16U, &ext);
                 int rc = xfs_ext_push(vec, &ext);
-                if (rc != 0) return rc;
+                if (rc != 0) {
+                    free(vec->items);
+                    memset(vec, 0, sizeof(*vec));
+                    return rc;
+                }
             }
             return 0;
         }
         size_t max_ptrs = (fork_cap - 4U) / 16U;
         if (numrecs > max_ptrs) numrecs = (uint16_t)max_ptrs;
         size_t ptr_base = 4U + max_ptrs * 8U;
+        uint32_t visits = 0;
         for (uint16_t i = 0; i < numrecs; i++) {
             uint64_t child_fsb = lfs_be64(fork + ptr_base + (size_t)i * 8U);
-            int rc = xfs_collect_bmbt_block(fs, child_fsb, 1, vec);
-            if (rc != 0) return rc;
+            int rc = xfs_collect_bmbt_block(fs, child_fsb, 1, vec, &visits);
+            if (rc != 0) {
+                free(vec->items);
+                memset(vec, 0, sizeof(*vec));
+                return rc;
+            }
         }
         return 0;
     }
@@ -598,21 +627,73 @@ static int xfs_read(legacyfs_t *fs, uint64_t ino, uint64_t offset, size_t length
 
 static int xfs_readlink(legacyfs_t *fs, uint64_t ino, char *buffer, size_t buffer_size, size_t *out_len) {
     if (buffer_size == 0) return -EINVAL;
-    uint8_t tmp[4096];
-    size_t got = 0;
-    /* XFS remote symlink blocks may carry a 56-byte XSLM v5 header */
-    int rc = xfs_read_data_fork(fs, ino, S_IFLNK, 0, sizeof(tmp), tmp, &got);
+    const xfs_priv_t *p = (const xfs_priv_t *)fs->priv;
+    uint8_t di[2048];
+    size_t fork_off = 0, fork_cap = 0;
+    uint8_t fmt = 0;
+    uint64_t nextents = 0;
+    int rc = xfs_load_dinode(fs, ino, di, sizeof(di), &fork_off, &fork_cap, &fmt, &nextents);
+    if (rc != 0) return rc;
+    if ((lfs_be16(di + 2) & S_IFMT) != S_IFLNK) return -EINVAL;
+
+    uint64_t fsize = lfs_be64(di + 56);
+    const uint8_t *fork = di + fork_off;
+
+    if (fmt == XFS_DFORK_LOCAL) {
+        size_t avail = (fsize < (uint64_t)fork_cap) ? (size_t)fsize : fork_cap;
+        size_t copy = (avail < buffer_size - 1U) ? avail : (buffer_size - 1U);
+        memcpy(buffer, fork, copy);
+        buffer[copy] = '\0';
+        if (out_len) *out_len = copy;
+        return 0;
+    }
+
+    /* Remote symlink: each extent block on XFS v5 starts with a 56-byte "XSLM" header before target bytes */
+    xfs_ext_vec_t vec;
+    rc = xfs_load_extents(fs, fork, fork_cap, fmt, nextents, &vec);
     if (rc != 0) return rc;
 
-    const uint8_t *src = tmp;
-    if (got > 56U && lfs_be32(tmp) == 0x58534C4DU) { /* "XSLM" */
-        src = tmp + 56U;
-        got -= 56U;
+    uint8_t *blk = (uint8_t *)malloc(p->blocksize);
+    if (!blk) {
+        free(vec.items);
+        return -ENOMEM;
     }
-    size_t copy = (got < buffer_size - 1U) ? got : (buffer_size - 1U);
-    memcpy(buffer, src, copy);
-    buffer[copy] = '\0';
-    if (out_len) *out_len = copy;
+
+    size_t want = (fsize < (uint64_t)(buffer_size - 1U)) ? (size_t)fsize : (buffer_size - 1U);
+    size_t written = 0;
+    for (size_t ei = 0; ei < vec.count && written < want; ei++) {
+        if (vec.items[ei].unwritten) continue;
+        for (uint64_t bi = 0; bi < vec.items[ei].blockcount && written < want; bi++) {
+            uint64_t disk_off = xfs_fsb_to_byte(p, vec.items[ei].startblock + bi);
+            if (disk_off == UINT64_MAX) {
+                free(blk);
+                free(vec.items);
+                return -EIO;
+            }
+            rc = lfs_read_bytes(fs, disk_off, p->blocksize, blk);
+            if (rc != 0) {
+                free(blk);
+                free(vec.items);
+                return rc;
+            }
+            const uint8_t *src = blk;
+            size_t pay = p->blocksize;
+            if (p->blocksize > 56U && lfs_be32(blk) == 0x58534C4DU) { /* "XSLM" */
+                uint32_t hdr_bytes = lfs_be32(blk + 12U);
+                src = blk + 56U;
+                pay = p->blocksize - 56U;
+                if (hdr_bytes > 0U && (size_t)hdr_bytes < pay) pay = (size_t)hdr_bytes;
+            }
+            size_t take = (want - written < pay) ? (want - written) : pay;
+            memcpy(buffer + written, src, take);
+            written += take;
+        }
+    }
+
+    free(blk);
+    free(vec.items);
+    buffer[written] = '\0';
+    if (out_len) *out_len = written;
     return 0;
 }
 

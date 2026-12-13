@@ -770,8 +770,25 @@ static void zfs_raidz_assemble(
     }
 }
 
-/* OpenZFS GF(2^8) arithmetic (poly x^8 + x^4 + x^3 + x^2 + 1 = 0x11d, generator 0x02) */
-static const uint8_t k_zfs_gf_exp[255] = {
+/* OpenZFS GF(2^8) arithmetic (poly x^8 + x^4 + x^3 + x^2 + 1 = 0x11d, generator 0x02).
+ * Doubled 510-entry exp table avoids per-byte '% 255U' divisions in RAID-Z2 reconstruction. */
+static const uint8_t k_zfs_gf_exp[510] = {
+    0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U, 0x80U, 0x1dU, 0x3aU, 0x74U, 0xe8U, 0xcdU, 0x87U, 0x13U, 0x26U,
+    0x4cU, 0x98U, 0x2dU, 0x5aU, 0xb4U, 0x75U, 0xeaU, 0xc9U, 0x8fU, 0x03U, 0x06U, 0x0cU, 0x18U, 0x30U, 0x60U, 0xc0U,
+    0x9dU, 0x27U, 0x4eU, 0x9cU, 0x25U, 0x4aU, 0x94U, 0x35U, 0x6aU, 0xd4U, 0xb5U, 0x77U, 0xeeU, 0xc1U, 0x9fU, 0x23U,
+    0x46U, 0x8cU, 0x05U, 0x0aU, 0x14U, 0x28U, 0x50U, 0xa0U, 0x5dU, 0xbaU, 0x69U, 0xd2U, 0xb9U, 0x6fU, 0xdeU, 0xa1U,
+    0x5fU, 0xbeU, 0x61U, 0xc2U, 0x99U, 0x2fU, 0x5eU, 0xbcU, 0x65U, 0xcaU, 0x89U, 0x0fU, 0x1eU, 0x3cU, 0x78U, 0xf0U,
+    0xfdU, 0xe7U, 0xd3U, 0xbbU, 0x6bU, 0xd6U, 0xb1U, 0x7fU, 0xfeU, 0xe1U, 0xdfU, 0xa3U, 0x5bU, 0xb6U, 0x71U, 0xe2U,
+    0xd9U, 0xafU, 0x43U, 0x86U, 0x11U, 0x22U, 0x44U, 0x88U, 0x0dU, 0x1aU, 0x34U, 0x68U, 0xd0U, 0xbdU, 0x67U, 0xceU,
+    0x81U, 0x1fU, 0x3eU, 0x7cU, 0xf8U, 0xedU, 0xc7U, 0x93U, 0x3bU, 0x76U, 0xecU, 0xc5U, 0x97U, 0x33U, 0x66U, 0xccU,
+    0x85U, 0x17U, 0x2eU, 0x5cU, 0xb8U, 0x6dU, 0xdaU, 0xa9U, 0x4fU, 0x9eU, 0x21U, 0x42U, 0x84U, 0x15U, 0x2aU, 0x54U,
+    0xa8U, 0x4dU, 0x9aU, 0x29U, 0x52U, 0xa4U, 0x55U, 0xaaU, 0x49U, 0x92U, 0x39U, 0x72U, 0xe4U, 0xd5U, 0xb7U, 0x73U,
+    0xe6U, 0xd1U, 0xbfU, 0x63U, 0xc6U, 0x91U, 0x3fU, 0x7eU, 0xfcU, 0xe5U, 0xd7U, 0xb3U, 0x7bU, 0xf6U, 0xf1U, 0xffU,
+    0xe3U, 0xdbU, 0xabU, 0x4bU, 0x96U, 0x31U, 0x62U, 0xc4U, 0x95U, 0x37U, 0x6eU, 0xdcU, 0xa5U, 0x57U, 0xaeU, 0x41U,
+    0x82U, 0x19U, 0x32U, 0x64U, 0xc8U, 0x8dU, 0x07U, 0x0eU, 0x1cU, 0x38U, 0x70U, 0xe0U, 0xddU, 0xa7U, 0x53U, 0xa6U,
+    0x51U, 0xa2U, 0x59U, 0xb2U, 0x79U, 0xf2U, 0xf9U, 0xefU, 0xc3U, 0x9bU, 0x2bU, 0x56U, 0xacU, 0x45U, 0x8aU, 0x09U,
+    0x12U, 0x24U, 0x48U, 0x90U, 0x3dU, 0x7aU, 0xf4U, 0xf5U, 0xf7U, 0xf3U, 0xfbU, 0xebU, 0xcbU, 0x8bU, 0x0bU, 0x16U,
+    0x2cU, 0x58U, 0xb0U, 0x7dU, 0xfaU, 0xe9U, 0xcfU, 0x83U, 0x1bU, 0x36U, 0x6cU, 0xd8U, 0xadU, 0x47U, 0x8eU,
     0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U, 0x80U, 0x1dU, 0x3aU, 0x74U, 0xe8U, 0xcdU, 0x87U, 0x13U, 0x26U,
     0x4cU, 0x98U, 0x2dU, 0x5aU, 0xb4U, 0x75U, 0xeaU, 0xc9U, 0x8fU, 0x03U, 0x06U, 0x0cU, 0x18U, 0x30U, 0x60U, 0xc0U,
     0x9dU, 0x27U, 0x4eU, 0x9cU, 0x25U, 0x4aU, 0x94U, 0x35U, 0x6aU, 0xd4U, 0xb5U, 0x77U, 0xeeU, 0xc1U, 0x9fU, 0x23U,
@@ -815,12 +832,12 @@ static inline uint8_t zfs_gf_mul2(uint8_t x) {
 
 static inline uint8_t zfs_gf_mul(uint8_t a, uint8_t b) {
     if (a == 0U || b == 0U) return 0U;
-    return k_zfs_gf_exp[((unsigned)k_zfs_gf_log[a] + (unsigned)k_zfs_gf_log[b]) % 255U];
+    return k_zfs_gf_exp[(unsigned)k_zfs_gf_log[a] + (unsigned)k_zfs_gf_log[b]];
 }
 
 static inline uint8_t zfs_gf_inv(uint8_t a) {
     if (a == 0U) return 0U;
-    return k_zfs_gf_exp[(255U - (unsigned)k_zfs_gf_log[a]) % 255U];
+    return k_zfs_gf_exp[255U - (unsigned)k_zfs_gf_log[a]];
 }
 
 static inline uint8_t zfs_gf_pow2(int exp) {
@@ -1332,8 +1349,9 @@ static int zfs_read_bp_depth(
         const zfs_top_vdev_t *tv = &priv->top_vdevs[vdev_id];
 
         uint8_t is_gang = (uint8_t)((w1 >> 63) & 1ULL);
-        uint64_t dva_off = (w1 & ~(1ULL << 63)) << 9;
-        if (dva_off > UINT64_MAX - ZFS_VDEV_HEADER_SIZE) continue;
+        uint64_t dva_sec = w1 & ~(1ULL << 63);
+        if (dva_sec > ((UINT64_MAX - ZFS_VDEV_HEADER_SIZE) >> 9)) continue;
+        uint64_t dva_off = dva_sec << 9;
 
         if (is_gang) {
             uint8_t gbh[512];
@@ -1858,8 +1876,22 @@ static int zfs_mount(legacyfs_t *fs) {
         return -ENOMEM;
     }
 
-    /* Scan uberblock rings across all member devices and vdev labels; pick highest ub_txg whose MOS decodes */
-    uint64_t best_txg = 0;
+    /* Collect uberblock candidates across all devices/labels and probe in descending ub_txg order
+     * so degraded/RAID-Z2 pools decode the newest MOS first instead of grinding through stale txg rings. */
+    typedef struct {
+        uint64_t txg;
+        int le;
+        uint8_t rootbp[128];
+    } zfs_ub_cand_t;
+    size_t cand_cap = 256U, cand_cnt = 0U;
+    zfs_ub_cand_t *cands = (zfs_ub_cand_t *)malloc(cand_cap * sizeof(zfs_ub_cand_t));
+    if (!cands) {
+        free(ub_ring);
+        zfs_free_priv(p);
+        fs->priv = NULL;
+        return -ENOMEM;
+    }
+
     int found_mos = 0;
     size_t ndevs = lfs_device_count(fs);
 
@@ -1885,25 +1917,61 @@ static int zfs_mount(legacyfs_t *fs) {
                 if (le < 0) continue;
 
                 uint64_t txg = zfs_u64(ub + 16U, le);
-                if (txg == 0 || (found_mos && txg <= best_txg)) continue;
-                if (zfs_bp_is_hole(ub + 40U, le)) continue;
+                if (txg == 0 || zfs_bp_is_hole(ub + 40U, le)) continue;
 
-                zfs_blk_ref_t mos_ref;
-                if (zfs_read_bp(fs, ub + 40U, le, &mos_ref) == 0 && mos_ref.len >= ZFS_DNODE_SIZE) {
-                    memset(p->mos_os, 0, sizeof(p->mos_os));
-                    memcpy(p->mos_os, mos_ref.data, mos_ref.len < sizeof(p->mos_os) ? mos_ref.len : sizeof(p->mos_os));
-                    zfs_blk_ref_put(p, &mos_ref);
-                    best_txg = txg;
-                    p->pool_is_le = le;
-                    p->ub_txg = txg;
-                    found_mos = 1;
-                } else {
-                    zfs_blk_ref_put(p, &mos_ref);
+                /* Deduplicate identical (txg, rootbp) pairs across redundant labels */
+                int dup = 0;
+                for (size_t ci = 0; ci < cand_cnt; ci++) {
+                    if (cands[ci].txg == txg && cands[ci].le == le &&
+                        memcmp(cands[ci].rootbp, ub + 40U, 128U) == 0) {
+                        dup = 1;
+                        break;
+                    }
                 }
+                if (dup) continue;
+
+                if (cand_cnt == cand_cap) {
+                    if (cand_cap >= 4096U) continue;
+                    size_t ncap = cand_cap * 2U;
+                    zfs_ub_cand_t *nc = (zfs_ub_cand_t *)realloc(cands, ncap * sizeof(zfs_ub_cand_t));
+                    if (!nc) continue;
+                    cands = nc;
+                    cand_cap = ncap;
+                }
+                cands[cand_cnt].txg = txg;
+                cands[cand_cnt].le = le;
+                memcpy(cands[cand_cnt].rootbp, ub + 40U, 128U);
+                cand_cnt++;
             }
         }
     }
     free(ub_ring);
+
+    /* Insertion sort descending by txg (small N, typically <= 128 unique entries) */
+    for (size_t i = 1; i < cand_cnt; i++) {
+        zfs_ub_cand_t key = cands[i];
+        size_t j = i;
+        while (j > 0 && cands[j - 1U].txg < key.txg) {
+            cands[j] = cands[j - 1U];
+            j--;
+        }
+        cands[j] = key;
+    }
+
+    for (size_t ci = 0; ci < cand_cnt; ci++) {
+        zfs_blk_ref_t mos_ref;
+        if (zfs_read_bp(fs, cands[ci].rootbp, cands[ci].le, &mos_ref) == 0 && mos_ref.len >= ZFS_DNODE_SIZE) {
+            memset(p->mos_os, 0, sizeof(p->mos_os));
+            memcpy(p->mos_os, mos_ref.data, mos_ref.len < sizeof(p->mos_os) ? mos_ref.len : sizeof(p->mos_os));
+            zfs_blk_ref_put(p, &mos_ref);
+            p->pool_is_le = cands[ci].le;
+            p->ub_txg = cands[ci].txg;
+            found_mos = 1;
+            break;
+        }
+        zfs_blk_ref_put(p, &mos_ref);
+    }
+    free(cands);
 
     if (!found_mos) {
         zfs_free_priv(p);
