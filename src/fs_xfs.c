@@ -13,6 +13,14 @@
 #define XFS_DFORK_LOCAL     1
 #define XFS_DFORK_EXTENTS   2
 #define XFS_DFORK_BTREE     3
+#define XFS_BMBT_CACHE_SLOTS 8U
+
+typedef struct {
+    int      valid;
+    uint64_t fsb;
+    uint64_t lru_tick;
+    uint8_t *data;
+} xfs_bmbt_cache_entry_t;
 
 typedef struct {
     uint32_t blocksize;
@@ -28,6 +36,13 @@ typedef struct {
     uint8_t  agblklog;
     uint8_t  blocklog;
     int      has_ftype;
+
+    /* 1-entry dinode cache + 8-slot B+tree (BMAP/BMA3) block cache */
+    int      dinode_cache_valid;
+    uint64_t dinode_cache_ino;
+    uint8_t  dinode_cache_buf[2048];
+    xfs_bmbt_cache_entry_t bmbt_cache[XFS_BMBT_CACHE_SLOTS];
+    uint64_t cache_tick;
 } xfs_priv_t;
 
 typedef struct {
@@ -120,7 +135,13 @@ static int xfs_mount(legacyfs_t *fs) {
 }
 
 static void xfs_unmount(legacyfs_t *fs) {
-    free(fs->priv);
+    xfs_priv_t *p = (xfs_priv_t *)fs->priv;
+    if (p) {
+        for (size_t i = 0; i < XFS_BMBT_CACHE_SLOTS; i++) {
+            free(p->bmbt_cache[i].data);
+        }
+        free(p);
+    }
     fs->priv = NULL;
 }
 
@@ -151,12 +172,21 @@ static int xfs_load_dinode(
     uint8_t *out_fmt,
     uint64_t *out_nextents
 ) {
-    const xfs_priv_t *p = (const xfs_priv_t *)fs->priv;
+    xfs_priv_t *p = (xfs_priv_t *)fs->priv;
     if (buf_cap < p->inodesize) return -EINVAL;
-    uint64_t off = xfs_ino_to_byte(p, ino);
-    if (off == UINT64_MAX) return -ENOENT;
-    int rc = lfs_read_bytes(fs, off, p->inodesize, buf);
-    if (rc != 0) return rc;
+    if (p->dinode_cache_valid && p->dinode_cache_ino == ino && p->inodesize <= sizeof(p->dinode_cache_buf)) {
+        memcpy(buf, p->dinode_cache_buf, p->inodesize);
+    } else {
+        uint64_t off = xfs_ino_to_byte(p, ino);
+        if (off == UINT64_MAX) return -ENOENT;
+        int rc = lfs_read_bytes(fs, off, p->inodesize, buf);
+        if (rc != 0) return rc;
+        if (p->inodesize <= sizeof(p->dinode_cache_buf)) {
+            memcpy(p->dinode_cache_buf, buf, p->inodesize);
+            p->dinode_cache_ino = ino;
+            p->dinode_cache_valid = 1;
+        }
+    }
 
     if (lfs_be16(buf + 0) != XFS_DINODE_MAGIC) return -ENOENT;
     uint8_t ver = buf[4];
@@ -240,67 +270,134 @@ static int xfs_ext_push(xfs_ext_vec_t *v, const xfs_extent_t *e) {
 
 #define XFS_MAX_BMBT_VISITS 65536U
 
-static int xfs_collect_bmbt_block(legacyfs_t *fs, uint64_t fsb, int depth, xfs_ext_vec_t *vec, uint32_t *visits) {
+static int xfs_read_bmbt_cached(legacyfs_t *fs, uint64_t fsb, const uint8_t **out_blk) {
+    xfs_priv_t *p = (xfs_priv_t *)fs->priv;
+    for (size_t i = 0; i < XFS_BMBT_CACHE_SLOTS; i++) {
+        if (p->bmbt_cache[i].valid && p->bmbt_cache[i].fsb == fsb && p->bmbt_cache[i].data) {
+            p->bmbt_cache[i].lru_tick = ++p->cache_tick;
+            *out_blk = p->bmbt_cache[i].data;
+            return 0;
+        }
+    }
+
+    uint64_t byte_off = xfs_fsb_to_byte(p, fsb);
+    if (byte_off == UINT64_MAX) return -EIO;
+
+    size_t victim = 0;
+    for (size_t i = 0; i < XFS_BMBT_CACHE_SLOTS; i++) {
+        if (!p->bmbt_cache[i].valid) {
+            victim = i;
+            break;
+        }
+        if (p->bmbt_cache[i].lru_tick < p->bmbt_cache[victim].lru_tick) {
+            victim = i;
+        }
+    }
+
+    if (!p->bmbt_cache[victim].data) {
+        p->bmbt_cache[victim].data = (uint8_t *)malloc(p->blocksize);
+        if (!p->bmbt_cache[victim].data) return -ENOMEM;
+    }
+    int rc = lfs_read_bytes(fs, byte_off, p->blocksize, p->bmbt_cache[victim].data);
+    if (rc != 0) {
+        p->bmbt_cache[victim].valid = 0;
+        return rc;
+    }
+    p->bmbt_cache[victim].valid = 1;
+    p->bmbt_cache[victim].fsb = fsb;
+    p->bmbt_cache[victim].lru_tick = ++p->cache_tick;
+    *out_blk = p->bmbt_cache[victim].data;
+    return 0;
+}
+
+static int xfs_collect_bmbt_block_range(
+    legacyfs_t *fs,
+    uint64_t fsb,
+    int depth,
+    uint64_t min_lblk,
+    uint64_t max_lblk,
+    xfs_ext_vec_t *vec,
+    uint32_t *visits
+) {
     if (depth > 8) return -EIO;
     if (visits) {
         if (*visits >= XFS_MAX_BMBT_VISITS) return -ELOOP;
         (*visits)++;
     }
     const xfs_priv_t *p = (const xfs_priv_t *)fs->priv;
-    uint64_t byte_off = xfs_fsb_to_byte(p, fsb);
-    if (byte_off == UINT64_MAX) return -EIO;
+    const uint8_t *cached_blk = NULL;
+    int rc = xfs_read_bmbt_cached(fs, fsb, &cached_blk);
+    if (rc != 0) return rc;
 
-    uint8_t *blk = (uint8_t *)malloc(p->blocksize);
-    if (!blk) return -ENOMEM;
-    int rc = lfs_read_bytes(fs, byte_off, p->blocksize, blk);
-    if (rc != 0) {
-        free(blk);
-        return rc;
-    }
-
-    uint32_t magic = lfs_be32(blk + 0);
+    uint32_t magic = lfs_be32(cached_blk + 0);
     size_t hdr_sz = 0;
     if (magic == 0x424D4150U) hdr_sz = 24U;      /* "BMAP" v4 */
     else if (magic == 0x424D4133U) hdr_sz = 72U; /* "BMA3" v5 */
-    else {
-        free(blk);
-        return -EIO;
-    }
+    else return -EIO;
 
-    uint16_t level = lfs_be16(blk + 4);
-    uint16_t numrecs = lfs_be16(blk + 6);
+    uint16_t level = lfs_be16(cached_blk + 4);
+    uint16_t numrecs = lfs_be16(cached_blk + 6);
     if (level == 0) {
         size_t max_recs = (p->blocksize - hdr_sz) / 16U;
         if (numrecs > max_recs) numrecs = (uint16_t)max_recs;
+        uint64_t prev_off = 0;
+        int monotonic = 1;
         for (uint16_t i = 0; i < numrecs; i++) {
             xfs_extent_t ext;
-            xfs_unpack_bmbt(blk + hdr_sz + (size_t)i * 16U, &ext);
+            xfs_unpack_bmbt(cached_blk + hdr_sz + (size_t)i * 16U, &ext);
+            if (i > 0 && ext.startoff < prev_off) monotonic = 0;
+            prev_off = ext.startoff;
+            if (ext.blockcount == 0) continue;
+            if (ext.startoff <= UINT64_MAX - ext.blockcount &&
+                ext.startoff + ext.blockcount <= min_lblk) {
+                continue;
+            }
+            if (monotonic && ext.startoff > max_lblk) {
+                break;
+            }
             rc = xfs_ext_push(vec, &ext);
             if (rc != 0) break;
         }
-    } else {
-        /* Internal B+tree block: keys (8B each) in lower half, 8B fsb pointers in upper half */
-        size_t avail = p->blocksize - hdr_sz;
-        size_t max_ptrs = avail / 16U;
-        if (numrecs > max_ptrs) numrecs = (uint16_t)max_ptrs;
-        size_t ptr_base = hdr_sz + max_ptrs * 8U;
-        for (uint16_t i = 0; i < numrecs; i++) {
-            uint64_t child_fsb = lfs_be64(blk + ptr_base + (size_t)i * 8U);
-            rc = xfs_collect_bmbt_block(fs, child_fsb, depth + 1, vec, visits);
-            if (rc != 0) break;
-        }
+        return rc;
     }
 
-    free(blk);
+    /* Copy keys + pointers locally before recursing so child reads can safely evict cache slots */
+    size_t avail = p->blocksize - hdr_sz;
+    size_t max_ptrs = avail / 16U;
+    if (numrecs > max_ptrs) numrecs = (uint16_t)max_ptrs;
+    if (numrecs == 0) return 0;
+
+    uint64_t *keys = (uint64_t *)malloc((size_t)numrecs * 2U * sizeof(uint64_t));
+    if (!keys) return -ENOMEM;
+    uint64_t *ptrs = keys + numrecs;
+    size_t ptr_base = hdr_sz + max_ptrs * 8U;
+    int keys_strict = 1;
+    for (uint16_t i = 0; i < numrecs; i++) {
+        keys[i] = lfs_be64(cached_blk + hdr_sz + (size_t)i * 8U);
+        ptrs[i] = lfs_be64(cached_blk + ptr_base + (size_t)i * 8U);
+        if (i > 0 && keys[i] <= keys[i - 1U]) keys_strict = 0;
+    }
+
+    for (uint16_t i = 0; i < numrecs; i++) {
+        if (keys_strict) {
+            if (i > 0 && keys[i] > max_lblk) break;
+            if (i + 1U < numrecs && keys[i + 1U] <= min_lblk) continue;
+        }
+        rc = xfs_collect_bmbt_block_range(fs, ptrs[i], depth + 1, min_lblk, max_lblk, vec, visits);
+        if (rc != 0) break;
+    }
+    free(keys);
     return rc;
 }
 
-static int xfs_load_extents(
+static int xfs_load_extents_range(
     legacyfs_t *fs,
     const uint8_t *fork,
     size_t fork_cap,
     uint8_t fmt,
     uint64_t nextents,
+    uint64_t min_lblk,
+    uint64_t max_lblk,
     xfs_ext_vec_t *vec
 ) {
     memset(vec, 0, sizeof(*vec));
@@ -310,6 +407,12 @@ static int xfs_load_extents(
         for (size_t i = 0; i < count; i++) {
             xfs_extent_t ext;
             xfs_unpack_bmbt(fork + i * 16U, &ext);
+            if (ext.blockcount == 0) continue;
+            if (ext.startoff <= UINT64_MAX - ext.blockcount &&
+                ext.startoff + ext.blockcount <= min_lblk) {
+                continue;
+            }
+            if (ext.startoff > max_lblk) continue;
             int rc = xfs_ext_push(vec, &ext);
             if (rc != 0) {
                 free(vec->items);
@@ -329,6 +432,12 @@ static int xfs_load_extents(
             for (uint16_t i = 0; i < numrecs; i++) {
                 xfs_extent_t ext;
                 xfs_unpack_bmbt(fork + 4U + (size_t)i * 16U, &ext);
+                if (ext.blockcount == 0) continue;
+                if (ext.startoff <= UINT64_MAX - ext.blockcount &&
+                    ext.startoff + ext.blockcount <= min_lblk) {
+                    continue;
+                }
+                if (ext.startoff > max_lblk) continue;
                 int rc = xfs_ext_push(vec, &ext);
                 if (rc != 0) {
                     free(vec->items);
@@ -341,10 +450,25 @@ static int xfs_load_extents(
         size_t max_ptrs = (fork_cap - 4U) / 16U;
         if (numrecs > max_ptrs) numrecs = (uint16_t)max_ptrs;
         size_t ptr_base = 4U + max_ptrs * 8U;
+        int keys_strict = 1;
+        for (uint16_t i = 1; i < numrecs; i++) {
+            if (lfs_be64(fork + 4U + (size_t)i * 8U) <= lfs_be64(fork + 4U + (size_t)(i - 1U) * 8U)) {
+                keys_strict = 0;
+                break;
+            }
+        }
         uint32_t visits = 0;
         for (uint16_t i = 0; i < numrecs; i++) {
+            if (keys_strict) {
+                uint64_t cur_k = lfs_be64(fork + 4U + (size_t)i * 8U);
+                if (i > 0 && cur_k > max_lblk) break;
+                if (i + 1U < numrecs) {
+                    uint64_t next_k = lfs_be64(fork + 4U + (size_t)(i + 1U) * 8U);
+                    if (next_k <= min_lblk) continue;
+                }
+            }
             uint64_t child_fsb = lfs_be64(fork + ptr_base + (size_t)i * 8U);
-            int rc = xfs_collect_bmbt_block(fs, child_fsb, 1, vec, &visits);
+            int rc = xfs_collect_bmbt_block_range(fs, child_fsb, 1, min_lblk, max_lblk, vec, &visits);
             if (rc != 0) {
                 free(vec->items);
                 memset(vec, 0, sizeof(*vec));
@@ -354,6 +478,17 @@ static int xfs_load_extents(
         return 0;
     }
     return -EINVAL;
+}
+
+static int xfs_load_extents(
+    legacyfs_t *fs,
+    const uint8_t *fork,
+    size_t fork_cap,
+    uint8_t fmt,
+    uint64_t nextents,
+    xfs_ext_vec_t *vec
+) {
+    return xfs_load_extents_range(fs, fork, fork_cap, fmt, nextents, 0ULL, UINT64_MAX, vec);
 }
 
 static legacyfs_ftype_t xfs_dir_ftype(uint8_t ft) {
@@ -576,41 +711,88 @@ static int xfs_read_data_fork(
         return 0;
     }
 
+    uint64_t min_lblk = offset >> p->blocklog;
+    uint64_t max_lblk = (offset + (uint64_t)to_read - 1ULL) >> p->blocklog;
     xfs_ext_vec_t vec;
-    rc = xfs_load_extents(fs, fork, fork_cap, fmt, nextents, &vec);
+    rc = xfs_load_extents_range(fs, fork, fork_cap, fmt, nextents, min_lblk, max_lblk, &vec);
     if (rc != 0) return rc;
 
     uint8_t *dst = (uint8_t *)buffer;
     memset(dst, 0, to_read);
     size_t done = 0;
+    size_t hint_idx = 0;
 
     while (done < to_read) {
         uint64_t cur = offset + done;
         uint64_t lblk = cur >> p->blocklog;
         uint32_t boff = (uint32_t)(cur & (p->blocksize - 1U));
-        size_t chunk = p->blocksize - boff;
-        if (chunk > to_read - done) chunk = to_read - done;
 
         const xfs_extent_t *hit = NULL;
-        for (size_t i = 0; i < vec.count; i++) {
+        const xfs_extent_t *next_ext = NULL;
+        for (size_t i = hint_idx; i < vec.count; i++) {
             if (lblk >= vec.items[i].startoff &&
                 lblk < vec.items[i].startoff + vec.items[i].blockcount) {
                 hit = &vec.items[i];
+                hint_idx = i;
                 break;
+            }
+            if (vec.items[i].startoff > lblk &&
+                (!next_ext || vec.items[i].startoff < next_ext->startoff)) {
+                next_ext = &vec.items[i];
+            }
+        }
+        if (!hit && hint_idx > 0) {
+            for (size_t i = 0; i < hint_idx; i++) {
+                if (lblk >= vec.items[i].startoff &&
+                    lblk < vec.items[i].startoff + vec.items[i].blockcount) {
+                    hit = &vec.items[i];
+                    hint_idx = i;
+                    break;
+                }
+                if (vec.items[i].startoff > lblk &&
+                    (!next_ext || vec.items[i].startoff < next_ext->startoff)) {
+                    next_ext = &vec.items[i];
+                }
             }
         }
 
-        if (hit && !hit->unwritten) {
-            uint64_t fsb = hit->startblock + (lblk - hit->startoff);
-            uint64_t disk_off = xfs_fsb_to_byte(p, fsb);
-            if (disk_off == UINT64_MAX) {
-                free(vec.items);
-                return -EIO;
+        size_t chunk = to_read - done;
+        if (hit) {
+            uint64_t delta = lblk - hit->startoff;
+            uint64_t rem_blks = hit->blockcount - delta;
+            uint64_t fsb = hit->startblock + delta;
+            uint64_t agbno = fsb & ((1ULL << p->agblklog) - 1ULL);
+            if (agbno < p->agblocks && rem_blks > (uint64_t)(p->agblocks - agbno)) {
+                rem_blks = (uint64_t)(p->agblocks - agbno);
             }
-            rc = lfs_read_bytes(fs, disk_off + boff, chunk, dst + done);
-            if (rc != 0) {
-                free(vec.items);
-                return rc;
+            if (rem_blks == 0) rem_blks = 1ULL;
+            if (rem_blks <= (UINT64_MAX >> p->blocklog)) {
+                uint64_t contig_bytes = (rem_blks << p->blocklog) - boff;
+                if ((uint64_t)chunk > contig_bytes) chunk = (size_t)contig_bytes;
+            } else {
+                size_t one_blk = p->blocksize - boff;
+                if (chunk > one_blk) chunk = one_blk;
+            }
+            if (!hit->unwritten) {
+                uint64_t disk_off = xfs_fsb_to_byte(p, fsb);
+                if (disk_off == UINT64_MAX) {
+                    free(vec.items);
+                    return -EIO;
+                }
+                rc = lfs_read_bytes(fs, disk_off + boff, chunk, dst + done);
+                if (rc != 0) {
+                    free(vec.items);
+                    return rc;
+                }
+            }
+        } else if (next_ext) {
+            uint64_t hole_blks = next_ext->startoff - lblk;
+            if (hole_blks <= (UINT64_MAX >> p->blocklog)) {
+                uint64_t hole_bytes = (hole_blks << p->blocklog) - boff;
+                if ((uint64_t)chunk > hole_bytes) chunk = (size_t)hole_bytes;
+            } else {
+                size_t one_blk = p->blocksize - boff;
+                if (chunk > one_blk) chunk = one_blk;
             }
         }
         done += chunk;

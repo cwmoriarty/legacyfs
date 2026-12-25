@@ -25,6 +25,7 @@
 #define BCH_MAX_NODE_SIZE           (1024U * 1024U)
 #define BCH_MAX_EXTENT_BYTES        (16U * 1024U * 1024U)
 #define BCH_NODE_CACHE_SLOTS        16U
+#define BCH_EXT_CACHE_SLOTS         2U
 #define BCH_BSET_CKPT_STRIDE        32U
 
 /* Superblock field types */
@@ -140,6 +141,17 @@ typedef struct {
 } bch_node_cache_entry_t;
 
 typedef struct {
+    int valid;
+    uint8_t dev;
+    uint8_t comp_type;
+    uint64_t offset_sec;
+    size_t comp_bytes;
+    size_t uncomp_bytes;
+    uint64_t lru_tick;
+    uint8_t *data;
+} bch_ext_cache_entry_t;
+
+typedef struct {
     uint32_t block_size;
     uint32_t btree_node_size;
     uint64_t time_base_lo;
@@ -149,6 +161,7 @@ typedef struct {
     uint8_t dev_idx;
     bch_tree_root_t roots[3]; /* 0=extents, 1=inodes, 2=dirents */
     bch_node_cache_entry_t node_cache[BCH_NODE_CACHE_SLOTS];
+    bch_ext_cache_entry_t ext_cache[BCH_EXT_CACHE_SLOTS];
     uint64_t cache_tick;
 } bch_priv_t;
 
@@ -169,6 +182,9 @@ static void bch_free_priv(bch_priv_t *priv) {
     for (size_t i = 0; i < BCH_NODE_CACHE_SLOTS; i++) {
         bch_node_clear_index(&priv->node_cache[i]);
         free(priv->node_cache[i].data);
+    }
+    for (size_t i = 0; i < BCH_EXT_CACHE_SLOTS; i++) {
+        free(priv->ext_cache[i].data);
     }
     free(priv);
 }
@@ -1591,6 +1607,31 @@ static int bch_extent_cb(void *ctx_ptr, const bch_key_t *k) {
             continue;
         }
 
+        bch_priv_t *priv = (bch_priv_t *)r->fs->priv;
+        int is_compressed = (crc->comp_type == BCH_COMP_LZ4 ||
+                             crc->comp_type == BCH_COMP_LZ4_OLD ||
+                             crc->comp_type == BCH_COMP_GZIP ||
+                             crc->comp_type == BCH_COMP_ZSTD);
+        if (is_compressed && priv) {
+            for (size_t ci = 0; ci < BCH_EXT_CACHE_SLOTS; ci++) {
+                bch_ext_cache_entry_t *ce = &priv->ext_cache[ci];
+                if (ce->valid && ce->data &&
+                    ce->dev == ptrs[pi].dev &&
+                    ce->offset_sec == ptrs[pi].offset_sec &&
+                    ce->comp_bytes == crc->comp_bytes &&
+                    ce->uncomp_bytes == crc->uncomp_bytes &&
+                    ce->comp_type == crc->comp_type) {
+                    ce->lru_tick = ++priv->cache_tick;
+                    int p_rc = bch_uncov_paint(r, ext_start, crc->slice_off, ce->data, ce->uncomp_bytes, ov_start, ov_end);
+                    if (p_rc != 0) {
+                        r->err = p_rc;
+                        return 1;
+                    }
+                    return (r->uncov_count == 0U) ? 1 : 0;
+                }
+            }
+        }
+
         uint8_t *raw_buf = (uint8_t *)malloc(crc->comp_bytes);
         if (!raw_buf) {
             r->err = -ENOMEM;
@@ -1645,6 +1686,23 @@ static int bch_extent_cb(void *ctx_ptr, const bch_key_t *k) {
         }
 
         int p_rc = bch_uncov_paint(r, ext_start, crc->slice_off, plain, plain_len, ov_start, ov_end);
+        if (decomp && priv) {
+            size_t victim = 0;
+            for (size_t ci = 0; ci < BCH_EXT_CACHE_SLOTS; ci++) {
+                if (!priv->ext_cache[ci].valid) { victim = ci; break; }
+                if (priv->ext_cache[ci].lru_tick < priv->ext_cache[victim].lru_tick) victim = ci;
+            }
+            free(priv->ext_cache[victim].data);
+            priv->ext_cache[victim].data = decomp;
+            priv->ext_cache[victim].dev = ptrs[pi].dev;
+            priv->ext_cache[victim].offset_sec = ptrs[pi].offset_sec;
+            priv->ext_cache[victim].comp_bytes = crc->comp_bytes;
+            priv->ext_cache[victim].uncomp_bytes = crc->uncomp_bytes;
+            priv->ext_cache[victim].comp_type = crc->comp_type;
+            priv->ext_cache[victim].lru_tick = ++priv->cache_tick;
+            priv->ext_cache[victim].valid = 1;
+            decomp = NULL;
+        }
         free(decomp);
         free(raw_buf);
         if (p_rc != 0) {

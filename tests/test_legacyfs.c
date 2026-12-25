@@ -4294,6 +4294,312 @@ static void test_btrfs_multidevice_raid(void) {
     free(payload);
 }
 
+typedef struct {
+    const uint8_t *low_data;
+    size_t low_size;
+    uint8_t backup_sb[4096];
+    uint64_t total_size;
+    uint64_t target_off;
+    size_t target_reads;
+} btrfs_backup_io_t;
+
+static int btrfs_backup_read_cb(void *ctx, uint64_t offset, size_t length, void *buffer) {
+    btrfs_backup_io_t *io = (btrfs_backup_io_t *)ctx;
+    if (offset > io->total_size || io->total_size - offset < (uint64_t)length) return EIO;
+    if (io->target_off != 0 && offset == io->target_off) {
+        io->target_reads++;
+    }
+    memset(buffer, 0, length);
+    if (offset < io->low_size) {
+        size_t avail = io->low_size - (size_t)offset;
+        if (avail > length) avail = length;
+        memcpy(buffer, io->low_data + offset, avail);
+    }
+    const uint64_t bsb_off = 67108864ULL;
+    if (offset + length > bsb_off && offset < bsb_off + sizeof(io->backup_sb)) {
+        uint64_t ov0 = (offset > bsb_off) ? offset : bsb_off;
+        uint64_t ov1 = (offset + length < bsb_off + sizeof(io->backup_sb))
+                     ? (offset + length) : (bsb_off + sizeof(io->backup_sb));
+        memcpy((uint8_t *)buffer + (ov0 - offset), io->backup_sb + (ov0 - bsb_off), (size_t)(ov1 - ov0));
+    }
+    return 0;
+}
+
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    uint64_t frag_off;
+    size_t frag_reads;
+    uint64_t meta_off;
+    size_t meta_reads;
+} sqfs_counted_io_t;
+
+static int sqfs_counted_read_cb(void *ctx, uint64_t offset, size_t length, void *buffer) {
+    sqfs_counted_io_t *io = (sqfs_counted_io_t *)ctx;
+    if (offset > io->size || io->size - (size_t)offset < length) return EIO;
+    if (offset == io->frag_off) io->frag_reads++;
+    if (offset == io->meta_off) io->meta_reads++;
+    memcpy(buffer, io->data + offset, length);
+    return 0;
+}
+
+/* 24. v0.7.1 fixes: Btrfs 64 MiB backup superblock probe/mount, compressed extent cache, SquashFS Zstd meta+fragment cache */
+static void test_v071_fixes(void) {
+    assert(strcmp(LEGACYFS_VERSION, "0.7.1") == 0);
+
+    /* A. Btrfs 64 MiB backup superblock probe + mount (primary 64 KiB wiped) + compressed extent cache */
+    {
+        const size_t low_sz = 256U * 1024U;
+        uint8_t *low = (uint8_t *)calloc(1, low_sz);
+        assert(low != NULL);
+        const uint32_t nodesz = 4096U;
+
+        btrfs_backup_io_t bio;
+        memset(&bio, 0, sizeof(bio));
+        bio.low_data = low;
+        bio.low_size = low_sz;
+        bio.total_size = 72ULL * 1024ULL * 1024ULL;
+        bio.target_off = 139264ULL; /* physical offset of Zstd extent */
+
+        uint8_t *sb = bio.backup_sb;
+        memcpy(sb + 64, "_BHRfS_M", 8);
+        put_le64(sb + 72, 99ULL); /* generation */
+        put_le64(sb + 80, 0x100000ULL);
+        put_le64(sb + 112, bio.total_size);
+        put_le64(sb + 120, 65536ULL);
+        put_le64(sb + 128, 256ULL);
+        put_le32(sb + 144, 4096U);
+        put_le32(sb + 148, nodesz);
+        put_le64(sb + 201, 1ULL);
+        strcpy((char *)sb + 299, "BTRFS_BACKUP64M");
+
+        put_le32(sb + 160, 97U);
+        btrfs_put_key(sb + 811, 256ULL, 228U, 0x100000ULL);
+        uint8_t *ch0 = sb + 811 + 17;
+        put_le64(ch0 + 0, 65536ULL);
+        put_le64(ch0 + 24, 1ULL);
+        put_le16(ch0 + 44, 1U);
+        put_le64(ch0 + 48 + 0, 1ULL);
+        put_le64(ch0 + 48 + 8, 131072ULL);
+        put_le32(sb + 0, test_btrfs_crc32c(sb + 32, 4096U - 32U));
+
+        /* ROOT_TREE at 0x100000 -> phys 131072 */
+        uint8_t *rt = low + 131072U;
+        put_le64(rt + 48, 0x100000ULL);
+        put_le32(rt + 96, 1U);
+        uint32_t ritem_sz = 200U;
+        uint32_t ritem_off = nodesz - 101U - ritem_sz;
+        btrfs_put_key(rt + 101, 5ULL, 132U, 0ULL);
+        put_le32(rt + 101 + 17, ritem_off);
+        put_le32(rt + 101 + 21, ritem_sz);
+        put_le64(rt + 101 + ritem_off + 176, 0x101000ULL);
+        put_le32(rt + 0, test_btrfs_crc32c(rt + 32, nodesz - 32U));
+
+        /* Zstd data extent at 0x102000 -> phys 139264 */
+        memcpy(low + 139264U, k_shared_zstd_vec, sizeof(k_shared_zstd_vec));
+
+        /* FS_TREE at 0x101000 -> phys 135168 (includes DIR_ITEM with real Linux btrfs_name_hash and subdir INODE_REF) */
+        uint8_t *ft = low + 135168U;
+        put_le64(ft + 48, 0x101000ULL);
+        put_le32(ft + 96, 9U);
+        uint32_t cur = nodesz - 101U;
+        uint8_t ino_buf[160];
+        btrfs_put_inode(ino_buf, S_IFDIR | 0755, 64);
+        cur -= 160U; memcpy(ft + 101U + cur, ino_buf, 160U);
+        btrfs_put_key(ft + 101U + 0U * 25U, 256ULL, 1U, 0ULL);
+        put_le32(ft + 101U + 0U * 25U + 17U, cur); put_le32(ft + 101U + 0U * 25U + 21U, 160U);
+
+        /* Linux btrfs_name_hash("zstd.txt") = crc32c_le(~1, "zstd.txt", 8) without final XOR */
+        uint32_t z_hash = 0xFFFFFFFEU;
+        for (size_t hi = 0; hi < 8U; hi++) {
+            z_hash ^= (uint8_t)"zstd.txt"[hi];
+            for (int hb = 0; hb < 8; hb++) z_hash = (z_hash >> 1) ^ ((z_hash & 1U) ? 0x82F63B78U : 0U);
+        }
+        uint8_t de[64]; memset(de, 0, sizeof(de));
+        btrfs_put_key(de, 257ULL, 1U, 0ULL);
+        put_le16(de + 27, 8U); de[29] = 1U; memcpy(de + 30, "zstd.txt", 8U);
+        cur -= 38U; memcpy(ft + 101U + cur, de, 38U);
+        btrfs_put_key(ft + 101U + 1U * 25U, 256ULL, 84U, (uint64_t)z_hash);
+        put_le32(ft + 101U + 1U * 25U + 17U, cur); put_le32(ft + 101U + 1U * 25U + 21U, 38U);
+
+        cur -= 38U; memcpy(ft + 101U + cur, de, 38U);
+        btrfs_put_key(ft + 101U + 2U * 25U, 256ULL, 96U, 2ULL);
+        put_le32(ft + 101U + 2U * 25U + 17U, cur); put_le32(ft + 101U + 2U * 25U + 21U, 38U);
+
+        uint8_t de_sub[64]; memset(de_sub, 0, sizeof(de_sub));
+        btrfs_put_key(de_sub, 258ULL, 1U, 0ULL);
+        put_le16(de_sub + 27, 3U); de_sub[29] = 2U; memcpy(de_sub + 30, "sub", 3U);
+        cur -= 33U; memcpy(ft + 101U + cur, de_sub, 33U);
+        btrfs_put_key(ft + 101U + 3U * 25U, 256ULL, 96U, 3ULL);
+        put_le32(ft + 101U + 3U * 25U + 17U, cur); put_le32(ft + 101U + 3U * 25U + 21U, 33U);
+
+        size_t zlen = strlen(k_shared_zstd_msg);
+        btrfs_put_inode(ino_buf, S_IFREG | 0644, zlen);
+        cur -= 160U; memcpy(ft + 101U + cur, ino_buf, 160U);
+        btrfs_put_key(ft + 101U + 4U * 25U, 257ULL, 1U, 0ULL);
+        put_le32(ft + 101U + 4U * 25U + 17U, cur); put_le32(ft + 101U + 4U * 25U + 21U, 160U);
+
+        uint8_t ext[53]; memset(ext, 0, sizeof(ext));
+        put_le64(ext + 8, zlen); ext[16] = 3U; ext[20] = 1U;
+        put_le64(ext + 21, 0x102000ULL);
+        put_le64(ext + 29, sizeof(k_shared_zstd_vec));
+        put_le64(ext + 45, zlen);
+        cur -= 53U; memcpy(ft + 101U + cur, ext, 53U);
+        btrfs_put_key(ft + 101U + 5U * 25U, 257ULL, 108U, 0ULL);
+        put_le32(ft + 101U + 5U * 25U + 17U, cur); put_le32(ft + 101U + 5U * 25U + 21U, 53U);
+
+        /* Subdir 258 -> nested dir 259 whose INODE_REF points back to 258 */
+        btrfs_put_inode(ino_buf, S_IFDIR | 0755, 64);
+        cur -= 160U; memcpy(ft + 101U + cur, ino_buf, 160U);
+        btrfs_put_key(ft + 101U + 6U * 25U, 258ULL, 1U, 0ULL);
+        put_le32(ft + 101U + 6U * 25U + 17U, cur); put_le32(ft + 101U + 6U * 25U + 21U, 160U);
+
+        btrfs_put_inode(ino_buf, S_IFDIR | 0755, 64);
+        cur -= 160U; memcpy(ft + 101U + cur, ino_buf, 160U);
+        btrfs_put_key(ft + 101U + 7U * 25U, 259ULL, 1U, 0ULL);
+        put_le32(ft + 101U + 7U * 25U + 17U, cur); put_le32(ft + 101U + 7U * 25U + 21U, 160U);
+
+        uint8_t iref[16]; memset(iref, 0, sizeof(iref));
+        put_le64(iref + 0, 2ULL); put_le16(iref + 8, 4U); memcpy(iref + 10, "nest", 4U);
+        cur -= 14U; memcpy(ft + 101U + cur, iref, 14U);
+        btrfs_put_key(ft + 101U + 8U * 25U, 259ULL, 12U, 258ULL);
+        put_le32(ft + 101U + 8U * 25U + 17U, cur); put_le32(ft + 101U + 8U * 25U + 21U, 14U);
+        put_le32(ft + 0, test_btrfs_crc32c(ft + 32, nodesz - 32U));
+
+        legacyfs_probe_info_t pinfo;
+        assert(legacyfs_probe_io(btrfs_backup_read_cb, &bio, bio.total_size, &pinfo) == 0);
+        assert(pinfo.kind == LEGACYFS_KIND_BTRFS);
+        assert(strcmp(pinfo.label, "BTRFS_BACKUP64M") == 0);
+
+        legacyfs_t *fs = NULL;
+        assert(legacyfs_open_io(btrfs_backup_read_cb, &bio, bio.total_size, LEGACYFS_KIND_UNKNOWN, &fs) == 0);
+        uint64_t ino = 0, parent_of_259 = 0;
+        assert(legacyfs_lookup_path(fs, "/zstd.txt", &ino) == 0);
+        assert(legacyfs_lookup(fs, 256ULL, "missing.txt", &ino) == -ENOENT);
+        assert(legacyfs_lookup(fs, 259ULL, "..", &parent_of_259) == 0 && parent_of_259 == 258ULL);
+
+        /* Reset counter after ZFS uberblock ring probe scans (128..256 KiB); verify compressed extent fetched ONCE */
+        bio.target_reads = 0U;
+        char reassembled[4096];
+        assert(zlen < sizeof(reassembled));
+        size_t pos = 0;
+        while (pos < zlen) {
+            size_t got = 0;
+            size_t want = (zlen - pos < 8U) ? (zlen - pos) : 8U;
+            assert(legacyfs_read(fs, ino, pos, want, reassembled + pos, &got) == 0 && got > 0U);
+            pos += got;
+        }
+        assert(pos == zlen && memcmp(reassembled, k_shared_zstd_msg, zlen) == 0);
+        assert(bio.target_reads == 1U);
+        assert(legacyfs_readlink(fs, ino, NULL, 16U, NULL) == -EINVAL);
+        char lbuf[8];
+        assert(legacyfs_readlink(fs, ino, lbuf, 0U, NULL) == -EINVAL);
+
+        legacyfs_close(fs);
+        free(low);
+    }
+
+    /* B. SquashFS 4.0 Zstd (comp=6) + 4-slot metadata cache + 1-slot fragment cache + readlink 0-size guard */
+    {
+        uint8_t *raw_img = (uint8_t *)calloc(1, 16384);
+        assert(raw_img != NULL);
+
+        /* Place Zstd-compressed fragment block at offset 256 containing k_shared_zstd_msg */
+        const uint64_t frag_blk_pos = 256ULL;
+        memcpy(raw_img + frag_blk_pos, k_shared_zstd_vec, sizeof(k_shared_zstd_vec));
+        size_t zlen = strlen(k_shared_zstd_msg);
+        assert(zlen >= 30U);
+
+        /* Uncompressed metadata blocks (bit 15 = 0x8000 set) to isolate Zstd fragment + meta caching */
+        uint8_t itab_raw[256]; memset(itab_raw, 0, sizeof(itab_raw));
+        /* Root BASIC_DIR at inner 0: 3 children ("a.txt", "b.txt", "s.lnk") */
+        /* dir_header(12) + (8+5) + (8+5) + (8+5) = 12 + 39 = 51 -> raw_size = 54 */
+        put_le16(itab_raw + 0, 1U); put_le16(itab_raw + 2, 0755U);
+        put_le32(itab_raw + 16, 0U); put_le32(itab_raw + 20, 2U);
+        put_le16(itab_raw + 24, 54U); put_le16(itab_raw + 26, 0U);
+
+        /* BASIC_FILE "a.txt" at inner 32: frag_idx=0, frag_off=0, size=10 */
+        put_le16(itab_raw + 32, 2U); put_le16(itab_raw + 34, 0644U);
+        put_le32(itab_raw + 32 + 20, 0U); put_le32(itab_raw + 32 + 24, 0U); put_le32(itab_raw + 32 + 28, 10U);
+
+        /* BASIC_FILE "b.txt" at inner 64: frag_idx=0, frag_off=10, size=15 */
+        put_le16(itab_raw + 64, 2U); put_le16(itab_raw + 66, 0644U);
+        put_le32(itab_raw + 64 + 20, 0U); put_le32(itab_raw + 64 + 24, 10U); put_le32(itab_raw + 64 + 28, 15U);
+
+        /* BASIC_SYMLINK "s.lnk" at inner 96 -> "a.txt" */
+        put_le16(itab_raw + 96, 3U); put_le16(itab_raw + 98, 0777U);
+        put_le32(itab_raw + 96 + 16, 1U); put_le32(itab_raw + 96 + 20, 5U);
+        memcpy(itab_raw + 96 + 24, "a.txt", 5U);
+
+        uint8_t dtab_raw[64]; memset(dtab_raw, 0, sizeof(dtab_raw));
+        put_le32(dtab_raw + 0, 2U); /* 3 entries */
+        put_le16(dtab_raw + 12 + 0, 32U); put_le16(dtab_raw + 12 + 4, 2U); put_le16(dtab_raw + 12 + 6, 4U);
+        memcpy(dtab_raw + 12 + 8, "a.txt", 5U);
+        put_le16(dtab_raw + 25 + 0, 64U); put_le16(dtab_raw + 25 + 4, 2U); put_le16(dtab_raw + 25 + 6, 4U);
+        memcpy(dtab_raw + 25 + 8, "b.txt", 5U);
+        put_le16(dtab_raw + 38 + 0, 96U); put_le16(dtab_raw + 38 + 4, 3U); put_le16(dtab_raw + 38 + 6, 4U);
+        memcpy(dtab_raw + 38 + 8, "s.lnk", 5U);
+
+        const uint64_t itab_pos = 2048ULL;
+        put_le16(raw_img + itab_pos, 0x8000U | 136U);
+        memcpy(raw_img + itab_pos + 2U, itab_raw, 136U);
+
+        const uint64_t dtab_pos = 4096ULL;
+        put_le16(raw_img + dtab_pos, 0x8000U | 51U);
+        memcpy(raw_img + dtab_pos + 2U, dtab_raw, 51U);
+
+        const uint64_t fmeta_pos = 6144ULL;
+        uint8_t fentry[16]; memset(fentry, 0, sizeof(fentry));
+        put_le64(fentry + 0, frag_blk_pos);
+        put_le32(fentry + 8, (uint32_t)sizeof(k_shared_zstd_vec)); /* bit 24 = 0 -> Zstd compressed! */
+        put_le16(raw_img + fmeta_pos, 0x8000U | 16U);
+        memcpy(raw_img + fmeta_pos + 2U, fentry, 16U);
+
+        const uint64_t ftab_pos = 8192ULL;
+        put_le64(raw_img + ftab_pos, fmeta_pos);
+
+        put_le32(raw_img + 0, 0x73717368U);
+        put_le32(raw_img + 4, 4U);
+        put_le32(raw_img + 12, 4096U);
+        put_le32(raw_img + 16, 1U); /* frag_count = 1 */
+        put_le16(raw_img + 20, 6U); /* SQFS_COMP_ZSTD */
+        put_le16(raw_img + 28, 4U);
+        put_le64(raw_img + 32, 0ULL);
+        put_le64(raw_img + 40, 9000ULL);
+        put_le64(raw_img + 48, UINT64_MAX);
+        put_le64(raw_img + 64, itab_pos);
+        put_le64(raw_img + 72, dtab_pos);
+        put_le64(raw_img + 80, ftab_pos);
+
+        sqfs_counted_io_t sio = { raw_img, 16384U, frag_blk_pos, 0U, itab_pos, 0U };
+        legacyfs_t *fs = NULL;
+        assert(legacyfs_open_io(sqfs_counted_read_cb, &sio, sio.size, LEGACYFS_KIND_SQUASHFS, &fs) == 0);
+
+        uint64_t ino_a = 0, ino_b = 0, ino_s = 0;
+        assert(legacyfs_lookup_path(fs, "/a.txt", &ino_a) == 0);
+        assert(legacyfs_lookup_path(fs, "/b.txt", &ino_b) == 0);
+        assert(legacyfs_lookup_path(fs, "/s.lnk", &ino_s) == 0);
+
+        char out_a[32], out_b[32];
+        size_t got = 0;
+        assert(legacyfs_read(fs, ino_a, 0, sizeof(out_a), out_a, &got) == 0 && got == 10U);
+        assert(memcmp(out_a, k_shared_zstd_msg, 10U) == 0);
+        assert(legacyfs_read(fs, ino_b, 0, sizeof(out_b), out_b, &got) == 0 && got == 15U);
+        assert(memcmp(out_b, k_shared_zstd_msg + 10U, 15U) == 0);
+
+        /* Both files share fragment 0 and the same inode metadata block -> each fetched ONCE */
+        assert(sio.frag_reads == 1U);
+        assert(sio.meta_reads == 1U);
+
+        assert(legacyfs_readlink(fs, ino_s, NULL, 16U, NULL) == -EINVAL);
+        assert(legacyfs_readlink(fs, ino_s, out_a, 0U, NULL) == -EINVAL);
+        assert(legacyfs_readlink(fs, ino_s, out_a, sizeof(out_a), &got) == 0 && got == 5U && strcmp(out_a, "a.txt") == 0);
+
+        legacyfs_close(fs);
+        free(raw_img);
+    }
+}
+
 int main(void) {
     printf("[legacyfs] Testing ReiserFS v3.6 (S+tree, tail-packed + indirect + symlink)...\n");
     test_reiserfs_v36();
@@ -4345,8 +4651,10 @@ int main(void) {
     test_btrfs_v061_fixes();
     printf("[legacyfs] Testing Btrfs multi-device pools (DUP, RAID0, RAID1/1C3/1C4, RAID10, RAID5, RAID6 degraded P+Q)...\n");
     test_btrfs_multidevice_raid();
+    printf("[legacyfs] Testing v0.7.1 fixes (Btrfs 64 MiB backup superblock, compressed extent cache, SquashFS Zstd meta+frag cache)...\n");
+    test_v071_fixes();
     printf("[legacyfs] Testing all remaining filesystem and container probes...\n");
     test_tier2_probes_and_fuzz_bounds();
-    printf("[legacyfs] All 40 filesystem and container tests passed.\n");
+    printf("[legacyfs] All 41 filesystem and container tests passed.\n");
     return 0;
 }

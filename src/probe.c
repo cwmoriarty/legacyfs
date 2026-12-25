@@ -538,6 +538,22 @@ static int probe_tier2(
         }
     }
 
+    /* Btrfs first backup superblock at 64 MiB (offset 67108864) when primary 64 KiB superblock is wiped */
+    if (try_read(fn, ctx, part_size, 67108864ULL, sizeof(buf64k), buf64k) &&
+        memcmp(buf64k + 64, "_BHRfS_M", 8) == 0) {
+        uint32_t ssz = lfs_le32(buf64k + 144);
+        uint32_t nsz = lfs_le32(buf64k + 148);
+        if (ssz >= 512U && ssz <= 65536U && lfs_is_pow2_u32(ssz) &&
+            nsz >= 4096U && nsz <= 65536U && lfs_is_pow2_u32(nsz)) {
+            fill_common(out, LEGACYFS_KIND_BTRFS, "Btrfs");
+            out->block_size = ssz;
+            out->total_bytes = lfs_le64(buf64k + 112);
+            lfs_format_uuid(buf64k + 32, out->uuid);
+            lfs_copy_trimmed_label(buf64k + 299, 256, out->label, sizeof(out->label));
+            return 1;
+        }
+    }
+
     return 0;
 }
 

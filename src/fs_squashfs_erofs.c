@@ -7,9 +7,19 @@
  * `ino` = squashfs_inode_ref + 1, where ref = ((uint64_t)meta_rel_off << 16) | inner_off
  */
 #define SQFS_META_SIZE 8192U
+#define SQFS_META_CACHE_SLOTS 4U
 #define SQFS_COMP_ZLIB 1U
 #define SQFS_COMP_ZSTD 6U
 #define SQFS_INVALID_FRAG 0xFFFFFFFFU
+
+typedef struct {
+    int      valid;
+    uint64_t disk_pos;
+    uint64_t next_pos;
+    size_t   uncomp_len;
+    uint64_t lru_tick;
+    uint8_t  data[SQFS_META_SIZE];
+} sqfs_meta_cache_entry_t;
 
 typedef struct {
     uint32_t block_size;
@@ -22,11 +32,20 @@ typedef struct {
     uint64_t dir_table_start;
     uint64_t frag_table_start;
     uint32_t frag_count;
+    /* 4-slot 8 KiB metadata cache (keeps dir, inode, ID, and fragment tables warm simultaneously) */
+    sqfs_meta_cache_entry_t meta_cache[SQFS_META_CACHE_SLOTS];
+    uint64_t meta_tick;
     /* 1-entry decompressed data block cache (avoids re-decompressing 128 KiB+ blocks per chunk) */
     uint8_t *blk_cache_buf;
     uint64_t blk_cache_disk_pos;
     uint32_t blk_cache_raw_sz;
     int      blk_cache_valid;
+    /* 1-entry decompressed fragment block cache + reusable raw compressed buffer */
+    uint8_t *frag_cache_buf;
+    uint32_t frag_cache_idx;
+    size_t   frag_cache_ulen;
+    int      frag_cache_valid;
+    uint8_t *io_cbuf;
 } sqfs_priv_t;
 
 static int sqfs_decompress_buf(uint16_t comp, const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
@@ -44,8 +63,18 @@ static int sqfs_decompress_buf(uint16_t comp, const uint8_t *src, size_t src_len
     return -ENOTSUP;
 }
 
-static int sqfs_read_meta_block(legacyfs_t *fs, uint64_t disk_pos, uint8_t out_buf[SQFS_META_SIZE], size_t *out_uncomp_len, uint64_t *out_next_pos) {
-    const sqfs_priv_t *p = (const sqfs_priv_t *)fs->priv;
+static int sqfs_read_meta_block(legacyfs_t *fs, uint64_t disk_pos, const uint8_t **out_ptr, size_t *out_uncomp_len, uint64_t *out_next_pos) {
+    sqfs_priv_t *p = (sqfs_priv_t *)fs->priv;
+    for (size_t i = 0; i < SQFS_META_CACHE_SLOTS; i++) {
+        if (p->meta_cache[i].valid && p->meta_cache[i].disk_pos == disk_pos) {
+            p->meta_cache[i].lru_tick = ++p->meta_tick;
+            *out_ptr = p->meta_cache[i].data;
+            *out_uncomp_len = p->meta_cache[i].uncomp_len;
+            if (out_next_pos) *out_next_pos = p->meta_cache[i].next_pos;
+            return 0;
+        }
+    }
+
     uint8_t hdr_raw[2];
     int rc = lfs_read_bytes(fs, disk_pos, 2, hdr_raw);
     if (rc != 0) return rc;
@@ -59,16 +88,37 @@ static int sqfs_read_meta_block(legacyfs_t *fs, uint64_t disk_pos, uint8_t out_b
     rc = lfs_read_bytes(fs, disk_pos + 2ULL, clen, cbuf);
     if (rc != 0) return rc;
 
-    if (uncomp) {
-        memcpy(out_buf, cbuf, clen);
-        *out_uncomp_len = clen;
-    } else {
-        size_t ulen = 0;
-        rc = sqfs_decompress_buf(p->compression, cbuf, clen, out_buf, SQFS_META_SIZE, &ulen);
-        if (rc != 0) return rc;
-        *out_uncomp_len = ulen;
+    size_t victim = 0;
+    for (size_t i = 0; i < SQFS_META_CACHE_SLOTS; i++) {
+        if (!p->meta_cache[i].valid) {
+            victim = i;
+            break;
+        }
+        if (p->meta_cache[i].lru_tick < p->meta_cache[victim].lru_tick) {
+            victim = i;
+        }
     }
-    if (out_next_pos) *out_next_pos = disk_pos + 2ULL + (uint64_t)clen;
+
+    sqfs_meta_cache_entry_t *slot = &p->meta_cache[victim];
+    slot->valid = 0;
+    size_t ulen = 0;
+    if (uncomp) {
+        memcpy(slot->data, cbuf, clen);
+        ulen = clen;
+    } else {
+        rc = sqfs_decompress_buf(p->compression, cbuf, clen, slot->data, SQFS_META_SIZE, &ulen);
+        if (rc != 0) return rc;
+    }
+
+    slot->disk_pos = disk_pos;
+    slot->next_pos = disk_pos + 2ULL + (uint64_t)clen;
+    slot->uncomp_len = ulen;
+    slot->lru_tick = ++p->meta_tick;
+    slot->valid = 1;
+
+    *out_ptr = slot->data;
+    *out_uncomp_len = ulen;
+    if (out_next_pos) *out_next_pos = slot->next_pos;
     return 0;
 }
 
@@ -77,16 +127,16 @@ static int sqfs_read_meta_bytes(legacyfs_t *fs, uint64_t block_disk_pos, uint32_
     size_t done = 0;
     uint64_t cur_pos = block_disk_pos;
     uint32_t cur_inner = inner_off;
-    uint8_t mbuf[SQFS_META_SIZE];
     uint32_t guard = 0;
 
     while (done < len) {
         if (++guard > 4096U) return -EIO;
+        const uint8_t *mptr = NULL;
         size_t ulen = 0;
         uint64_t next_pos = 0;
-        int rc = sqfs_read_meta_block(fs, cur_pos, mbuf, &ulen, &next_pos);
+        int rc = sqfs_read_meta_block(fs, cur_pos, &mptr, &ulen, &next_pos);
         if (rc != 0) return rc;
-        if (ulen == 0 || next_pos <= cur_pos) return -EIO;
+        if (!mptr || ulen == 0 || next_pos <= cur_pos) return -EIO;
         if (cur_inner >= ulen) {
             cur_inner -= (uint32_t)ulen;
             cur_pos = next_pos;
@@ -94,7 +144,7 @@ static int sqfs_read_meta_bytes(legacyfs_t *fs, uint64_t block_disk_pos, uint32_
         }
         size_t avail = ulen - cur_inner;
         size_t take = (len - done < avail) ? (len - done) : avail;
-        memcpy(dst + done, mbuf + cur_inner, take);
+        memcpy(dst + done, mptr + cur_inner, take);
         done += take;
         cur_inner = 0;
         cur_pos = next_pos;
@@ -132,6 +182,8 @@ static void sqfs_unmount(legacyfs_t *fs) {
     sqfs_priv_t *p = (sqfs_priv_t *)fs->priv;
     if (p) {
         free(p->blk_cache_buf);
+        free(p->frag_cache_buf);
+        free(p->io_cbuf);
         free(p);
     }
     fs->priv = NULL;
@@ -333,8 +385,14 @@ static int sqfs_readdir(legacyfs_t *fs, uint64_t dir_ino, legacyfs_readdir_cb cb
 }
 
 static int sqfs_read_fragment(legacyfs_t *fs, uint32_t frag_idx, uint32_t frag_off, size_t len, uint8_t *dst) {
-    const sqfs_priv_t *p = (const sqfs_priv_t *)fs->priv;
+    sqfs_priv_t *p = (sqfs_priv_t *)fs->priv;
     if (frag_idx >= p->frag_count || p->frag_table_start == UINT64_MAX) return -EIO;
+
+    if (p->frag_cache_valid && p->frag_cache_buf && p->frag_cache_idx == frag_idx) {
+        if ((uint64_t)frag_off + len > p->frag_cache_ulen) return -EIO;
+        memcpy(dst, p->frag_cache_buf + frag_off, len);
+        return 0;
+    }
 
     uint64_t ptr_off = p->frag_table_start + ((uint64_t)frag_idx / 512ULL) * 8ULL;
     uint8_t ptr_raw[8];
@@ -352,35 +410,36 @@ static int sqfs_read_fragment(legacyfs_t *fs, uint32_t frag_idx, uint32_t frag_o
     int uncomp = (raw_sz & 0x01000000U) != 0;
     if (disk_sz > p->block_size * 2U) return -EIO;
 
-    uint8_t *cbuf = (uint8_t *)malloc(disk_sz ? disk_sz : 1U);
-    uint8_t *ubuf = (uint8_t *)malloc(p->block_size);
-    if (!cbuf || !ubuf) {
-        free(cbuf);
-        free(ubuf);
-        return -ENOMEM;
+    if (!p->io_cbuf) {
+        p->io_cbuf = (uint8_t *)malloc(p->block_size * 2U);
+        if (!p->io_cbuf) return -ENOMEM;
+    }
+    if (!p->frag_cache_buf) {
+        p->frag_cache_buf = (uint8_t *)malloc(p->block_size);
+        if (!p->frag_cache_buf) return -ENOMEM;
+    }
+    p->frag_cache_valid = 0;
+
+    rc = lfs_read_bytes(fs, start_blk, disk_sz, p->io_cbuf);
+    if (rc != 0) return rc;
+
+    size_t ulen = 0;
+    if (uncomp) {
+        if (disk_sz > p->block_size) return -EIO;
+        memcpy(p->frag_cache_buf, p->io_cbuf, disk_sz);
+        ulen = disk_sz;
+    } else {
+        rc = sqfs_decompress_buf(p->compression, p->io_cbuf, disk_sz, p->frag_cache_buf, p->block_size, &ulen);
+        if (rc != 0) return rc;
     }
 
-    rc = lfs_read_bytes(fs, start_blk, disk_sz, cbuf);
-    if (rc == 0) {
-        size_t ulen = 0;
-        if (uncomp) {
-            if (disk_sz > p->block_size) rc = -EIO;
-            else {
-                memcpy(ubuf, cbuf, disk_sz);
-                ulen = disk_sz;
-            }
-        } else {
-            rc = sqfs_decompress_buf(p->compression, cbuf, disk_sz, ubuf, p->block_size, &ulen);
-        }
-        if (rc == 0) {
-            if ((uint64_t)frag_off + len > ulen) rc = -EIO;
-            else memcpy(dst, ubuf + frag_off, len);
-        }
-    }
+    p->frag_cache_idx = frag_idx;
+    p->frag_cache_ulen = ulen;
+    p->frag_cache_valid = 1;
 
-    free(cbuf);
-    free(ubuf);
-    return rc;
+    if ((uint64_t)frag_off + len > ulen) return -EIO;
+    memcpy(dst, p->frag_cache_buf + frag_off, len);
+    return 0;
 }
 
 static int sqfs_read(legacyfs_t *fs, uint64_t ino, uint64_t offset, size_t length, void *buffer, size_t *out_read) {
@@ -494,6 +553,7 @@ static int sqfs_read(legacyfs_t *fs, uint64_t ino, uint64_t offset, size_t lengt
 }
 
 static int sqfs_readlink(legacyfs_t *fs, uint64_t ino, char *buffer, size_t buffer_size, size_t *out_len) {
+    if (!buffer || buffer_size == 0) return -EINVAL;
     sqfs_inode_t si;
     int rc = sqfs_load_inode(fs, ino, &si);
     if (rc != 0) return rc;
@@ -735,6 +795,7 @@ static int erofs_read(legacyfs_t *fs, uint64_t ino, uint64_t offset, size_t leng
 }
 
 static int erofs_readlink(legacyfs_t *fs, uint64_t ino, char *buffer, size_t buffer_size, size_t *out_len) {
+    if (!buffer || buffer_size == 0) return -EINVAL;
     erofs_inode_t ei;
     int rc = erofs_load_inode(fs, ino, &ei);
     if (rc != 0) return rc;
